@@ -1,0 +1,20 @@
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+markers = ["audio: full CPU inference with both virtual environments and the local model"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 110
+extend-exclude = [".local", ".models", "jobs", "data", "cache", "dist", ".venv-*"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I"]
+
+[tool.ruff.lint.per-file-ignores]
+# These scripts are also invoked directly in their separate virtual environments.
+"pipeline.py" = ["E402"]
+"arrangers/guitar.py" = ["E402"]
+"stages/**/*.py" = ["E402"]
+"scripts/*.py" = ["E402"]
+"tests/*.py" = ["E402"]

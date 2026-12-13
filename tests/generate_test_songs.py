@@ -39,6 +39,29 @@ def midi_to_hz(midi_pitch: int) -> float:
     return 440.0 * (2.0 ** ((midi_pitch - 69) / 12.0))
 
 
+def generate_loose_arpeggio(out_dir: Path) -> Path:
+    """Four bars near 90 BPM with uneven attacks, a short lead-in and a silent tail."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    sr = 44100
+    signal = np.zeros(14 * sr, dtype=np.float32)
+    onset = 0.34
+    rng = np.random.default_rng(25)
+    for chord in (
+        [50, 57, 62, 66, 62, 57, 62, 66],  # D
+        [45, 52, 57, 61, 57, 52, 57, 61],  # A
+        [47, 54, 59, 62, 59, 54, 59, 62],  # Bm
+        [43, 50, 55, 59, 55, 50, 55, 59],  # G
+    ):
+        for pitch in chord:
+            start = round(sr * (onset + rng.normal(0, 0.018)))
+            note = _pluck_tone(midi_to_hz(pitch), 0.51, sr)
+            signal[start : start + len(note)] += note
+            onset += rng.choice([0.315, 0.32, 0.33, 0.36, 0.34])
+    wav = out_dir / "轻弹 分解和弦.wav"
+    write_wav_safe(wav, signal, sr)
+    return wav
+
+
 def generate_all(out_dir: Path) -> tuple[Path, Path]:
     out_dir.mkdir(parents=True, exist_ok=True)
     sr = 44100

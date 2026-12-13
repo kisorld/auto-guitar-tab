@@ -1,0 +1,93 @@
+{% from "icons.html" import icon %}
+<div class="score-head">
+  <div class="song-details">
+    <h1>{{ summary.title }}</h1>
+    <div class="tags">
+      {% if not offline and demo %}<span class="status done">示例曲谱</span>{% endif %}
+      {% if summary.preview %}<span class="status running">快速预览</span>{% endif %}
+      <span>{{ "吉他独奏" if summary.mode == "ORIGINAL" else "吉他弹唱" }}</span>
+      <span>{{ summary.bpm|round(1) }} BPM</span>
+      <span>{{ summary.time_signature|join('/') }} 拍</span>
+      <span>原调 {{ summary.original_key|replace(" major"," 大调")|replace(" minor"," 小调") }}</span>
+      <span>{{ "变调夹 " ~ summary.capo ~ " 品" if summary.capo else "免变调夹" }} · {{ summary.shape_key }} 调指法</span>
+      <span>{{ summary.num_bars }} 小节</span>
+    </div>
+  </div>
+  <div class="actions score-actions">
+    {% if not offline and not demo %}
+    <button class="icon-btn favorite" aria-pressed="{{ 'true' if job.favorite else 'false' }}" aria-label="{{ '取消收藏' if job.favorite else '收藏' }}" title="{{ '取消收藏' if job.favorite else '收藏' }}" data-favorite="{{ job.job_id }}">{{ icon('star') }}</button>
+    {% endif %}
+    <button class="btn" type="button" id="print" disabled>{{ icon('print',18) }}打印</button>
+    {% if not offline %}
+    <details class="download-menu">
+      <summary class="btn primary">{{ icon('download',18) }}下载曲谱{{ icon('down',16) }}</summary>
+      <div class="menu">
+        {% for kind, label, format in [('html','离线看谱网页','HTML'), ('chords','和弦谱','TXT'), ('atex','alphaTex 源文件','ATEX'), ('score','乐谱数据','JSON'), ('audio','转码音频','WAV')] %}
+          {% if not (demo and kind=='audio') %}<a href="{{ downloads }}/{{ kind }}" download>{{ label }}<small>{{ format }}</small></a>{% endif %}
+        {% endfor %}
+      </div>
+    </details>
+    {% endif %}
+  </div>
+</div>
+<div class="transport surface" aria-label="播放控制">
+  <button class="btn primary" id="play" disabled aria-label="播放">{{ icon('play',18,'play-icon') }}{{ icon('pause',18,'pause-icon') }}<span>加载中</span></button>
+  <button type="button" class="icon-btn" id="stop" aria-label="停止并回到开头" title="停止并回到开头" disabled>{{ icon('stop') }}</button>
+  <button type="button" class="icon-btn" id="loop" aria-label="循环播放" title="循环播放，可选择起止小节" aria-pressed="false" aria-controls="loop-range" disabled>{{ icon('repeat') }}</button>
+  <div class="timeline">
+    <span id="elapsed">0:00</span>
+    <input id="seek" type="range" min="0" max="1" value="0" step="1" aria-label="播放进度" disabled>
+    <span id="total">0:00</span>
+  </div>
+  <select id="speed" aria-label="播放速度" title="播放速度">
+    {% for speed in [0.5, 0.75, 0.85, 0.9, 1, 1.15] %}
+    <option value="{{ speed }}" {{ 'selected' if speed == 1 }}>{{ speed }}×</option>
+    {% endfor %}
+  </select>
+  <div id="loop-range" role="group" aria-label="循环范围" hidden>
+    <label>从第 <select id="loop-start" aria-label="循环起始小节"></select> 小节</label>
+    <label>到第 <select id="loop-end" aria-label="循环结束小节"></select> 小节</label>
+    <button type="button" class="link" id="loop-all">整曲</button>
+  </div>
+</div>
+<div class="error-line" id="play-error" role="alert" hidden>
+  <span></span><button class="link" id="reload-player">重新加载</button>
+</div>
+
+{% if summary.bar_chords or summary.chord_diagrams %}
+<details open class="surface practice">
+  <summary><h2>{{ icon("music",20) }}和弦走向</h2><span>点选小节定位</span>{{ icon("down",18) }}</summary>
+  <div class="bar-list">
+    {% for bar in summary.bar_chords %}
+      <button class="measure" data-bar="{{ bar.bar }}" type="button" title="{{ bar.section_cn }} · 第 {{ bar.bar }} 小节" disabled>
+        <small>{{ bar.bar }}</small>{% if bar.section_start %}<span>{{ bar.section_cn }}</span>{% endif %}<strong>{{ bar.display }}</strong>
+      </button>
+    {% endfor %}
+  </div>
+  {% if summary.chord_diagrams or summary.practice_guide.get('verse_pattern') %}
+  <details class="tips">
+    <summary>查看左手指法{{ "与右手节奏" if summary.practice_guide.get("verse_pattern") else "" }}{{ icon('down',16) }}</summary>
+    {% if summary.chord_diagrams %}
+    <div class="grips">
+      <span>第 6 弦 → 第 1 弦</span>
+      {% for diagram in summary.chord_diagrams %}
+        <span><b>{{ diagram.name }}</b> <code>{{ diagram.grip_text }}</code></span>
+      {% endfor %}
+    </div>
+    {% endif %}
+    {% if summary.practice_guide.get('verse_pattern') %}<p>{{ summary.practice_guide.verse_pattern }}</p>{% endif %}
+    {% if summary.practice_guide.get('chorus_pattern') and summary.practice_guide.chorus_pattern != summary.practice_guide.verse_pattern %}<p>{{ summary.practice_guide.chorus_pattern }}</p>{% endif %}
+  </details>
+  {% endif %}
+</details>
+{% endif %}
+<section class="surface sheet">
+  <div class="sheet-options">
+    <h2>{{ icon("guitar",22) }}练习谱</h2>
+    <label>音轨<select id="track" disabled aria-label="音轨"><option>加载中</option></select></label>
+    <label>音源<select id="sound" aria-label="音源"><option value="steel">民谣钢弦</option><option value="nylon">古典尼龙弦</option></select></label>
+    <label>谱面<select id="stave" aria-label="谱面"><option value="tab">六线谱</option><option value="both">五线谱 + 六线谱</option></select></label>
+  </div>
+  <div id="notation" aria-label="吉他谱面" aria-busy="true"></div>
+</section>
+<script type="application/json" id="score-data">{{ alphatex|tojson }}</script>

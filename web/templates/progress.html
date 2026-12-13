@@ -1,0 +1,25 @@
+{% extends "base.html" %}
+{% block title %}{{ job.title }}{% endblock %}
+{% block body %}
+<a class="back" href="{{ back }}">{{ icon('back',18) }}我的曲谱</a>
+{% set ended = job.status in ['error','cancelled'] %}
+<section id="progress" class="surface progress" data-id="{{ job.job_id }}" data-status="{{ job.status }}">
+  <div class="music-tile">{{ icon("info" if ended else "wave",32) }}</div>
+  <h1>{{ job.title }}</h1>
+  <p class="muted">{{ {"auto":"智能识别","lead":"吉他弹唱","guitar":"吉他独奏"}[job.prefer_mode] }} · {{ "快速预览" if job.preview else "完整出谱" }}{{ " · 跳过分离" if job.skip_separation else "" }}</p>
+  {% if ended %}
+    <h2>{{ "未能生成吉他谱" if job.status=="error" else "任务已取消" }}</h2>
+    <p>{% if job.status=="error" %}{{ job.message }}{% else %}录音仍保存在本机，可再次处理或从曲谱库删除。{% endif %}</p>
+    <div class="actions">
+      <a class="btn" href="/">选择其他文件</a>
+      <button class="btn primary" data-action="retry">{{ icon("retry",18) }}重新处理</button>
+    </div>
+  {% else %}
+    <div class="progress-line" role="status"><span id="step">{{ job.message }}</span><strong id="percent">{{ job.progress }}%</strong></div>
+    <progress id="bar" value="{{ job.progress }}" max="100" aria-label="扒谱进度"></progress>
+    <p class="muted">可以离开此页，稍后从「我的曲谱」继续查看。处理期间请保持本地服务运行。</p>
+    <div class="actions"><button class="btn" data-action="cancel" {% if job.status=="cancelling" %}disabled{% endif %}>取消任务</button><a href="{{ back }}" class="btn primary">返回曲谱库</a></div>
+  {% endif %}
+  <p class="error" id="progress-error" role="alert" hidden></p>
+</section>
+{% endblock %}

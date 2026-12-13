@@ -1,0 +1,82 @@
+{% extends "base.html" %}
+{% from "cards.html" import example_list, job_list %}
+{% block body %}
+<section class="hero">
+  <div>
+    <h1>把音乐变成<span>吉他谱</span></h1>
+    <p>上传一首歌，自动识别和弦、编配指法，边听边练。</p>
+  </div>
+  <img src="/static/landscape.webp" width="2172" height="724" alt="" fetchpriority="high">
+</section>
+
+<form class="workspace surface" id="create-form" data-max-mb="{{ config.max_upload_mb }}" data-max-seconds="{{ config.max_duration_s }}">
+  <div class="upload-pane">
+    <div class="pane-heading">
+      <h2>{{ icon('upload',21) }}上传音频</h2>
+      <button type="button" class="link" id="load-sample">{{ icon('headphones',16) }}试用示例音频</button>
+    </div>
+    <input type="file" id="audio-file" accept=".mp3,.wav,.m4a,.flac" hidden>
+    <button class="dropzone" type="button" id="dropzone" aria-label="选择音频文件，或拖放一个音频文件到这里">
+      <span class="file-illustration">
+        <svg viewBox="0 0 190 86" fill="none" aria-hidden="true">
+          <g stroke="#9fcfbf" stroke-width="3" stroke-linecap="round">
+            <path d="M4 42v3m8-8v13m8-17v21m8-29v37m8-27v17m8-32v47m8-36v25m8-18v11M186 42v3m-8-8v13m-8-17v21m-8-29v37m-8-27v17m-8-32v47m-8-36v25m-8-18v11"/>
+          </g>
+          <rect x="68" y="10" width="55" height="69" rx="9" fill="#c0e4d6" transform="rotate(10 96 44)"/>
+          <path d="M77 5h27l16 16v45a9 9 0 0 1-9 9H77a9 9 0 0 1-9-9V14a9 9 0 0 1 9-9Z" fill="#fff" stroke="#16856b" stroke-width="2.6" stroke-linejoin="round"/>
+          <path d="M104 5v11a5 5 0 0 0 5 5h11" fill="#cdeade" stroke="#16856b" stroke-width="2.6" stroke-linejoin="round"/>
+          <path d="M90 53V37l17-5v16" stroke="#16856b" stroke-width="3" stroke-linejoin="round"/>
+          <ellipse cx="85" cy="54" rx="6.5" ry="5" transform="rotate(-16 85 54)" fill="#16856b"/>
+          <ellipse cx="102" cy="49" rx="6.5" ry="5" transform="rotate(-16 102 49)" fill="#16856b"/>
+        </svg>
+      </span>
+      <strong>拖放音频文件到这里</strong>
+      <span class="choose-text">或<span>点击选择文件</span></span>
+      <small>MP3、WAV、FLAC、M4A<span>·</span>最大 {{ config.max_upload_mb }} MB</small>
+    </button>
+    <div class="selected" id="selected-file" hidden>
+      <div class="selected-heading">
+        <span class="music-tile">{{ icon('music',24) }}</span>
+        <div class="card-text"><strong id="file-name"></strong><small id="file-size"></small></div>
+        <button class="icon-btn" type="button" id="clear" aria-label="移除音频">{{ icon('close') }}</button>
+      </div>
+      <audio id="preview-audio" controls preload="metadata" aria-label="试听上传的音频"></audio>
+      <button class="link" type="button" id="replace">{{ icon('retry',16) }}更换文件</button>
+    </div>
+    <p id="file-error" class="error" role="alert" hidden></p>
+  </div>
+  <div class="settings-pane">
+    <div class="pane-heading"><h2>{{ icon('tune',21) }}出谱设置</h2></div>
+    <fieldset>
+      <legend class="sr-only">出谱模式</legend>
+      <div class="modes">
+        {% for value, name, symbol in [('auto','智能识别','spark'),('lead','弹唱谱','mic'),('guitar','独奏谱','guitar')] %}
+        <label><input type="radio" name="prefer_mode" value="{{ value }}" {% if value=="auto" %}checked{% endif %}><span>{{ icon(symbol,19) }}{{ name }}</span></label>
+        {% endfor %}
+      </div>
+      <p class="mode-description" id="mode-description" aria-live="polite">根据人声和吉他占比，自动选择合适的谱型。</p>
+      <label class="option">
+        <span>快速预览<small>仅处理前 {{ preview_s }} 秒</small></span>
+        <input id="preview" type="checkbox" role="switch" name="preview"><i></i>
+      </label>
+      <label class="option">
+        <span>跳过音轨分离<small>仅适合纯吉他录音</small></span>
+        <input id="skip" type="checkbox" role="switch" name="skip_separation"><i></i>
+      </label>
+    </fieldset>
+    <button class="btn primary start" id="start" type="submit">{{ icon('wave',21) }}<span>开始生成吉他谱</span></button>
+    <p id="submit-error" class="error" role="alert" hidden></p>
+  </div>
+</form>
+
+{% if recent %}
+<section class="shelf">
+  <div class="section-head"><h2>{{ icon('history',21) }}最近曲谱</h2><a class="link" href="/library">查看全部{{ icon('next',16) }}</a></div>
+  {{ job_list(recent) }}
+</section>
+{% endif %}
+<section class="shelf">
+  <div class="section-head"><h2>{{ icon('music',21) }}示例曲谱</h2><span>无需上传，直接试弹</span></div>
+  {{ example_list(examples) }}
+</section>
+{% endblock %}

@@ -1,10 +1,11 @@
-# S1/S2 音源分离与节拍分析环境依赖 (.venv-sep)
-# Windows CPU 版 PyTorch 建议通过 --index-url https://download.pytorch.org/whl/cpu 安装（详见 setup.ps1）
+# Install the CPU wheel pair first (scripts/bootstrap.py).
 torch==2.5.1
 torchaudio==2.5.1
-demucs
-soundfile
-pyyaml
-imageio-ffmpeg
-librosa
-# 可选高精节拍检测：pip install https://github.com/CPJKU/beat_this/archive/main.zip
+demucs==4.1.0
+numpy==1.26.4
+scipy==1.15.3
+librosa==0.11.0
+soundfile==0.14.0
+pyyaml==6.0.4
+imageio-ffmpeg==0.8.2
+setuptools==80.10.2

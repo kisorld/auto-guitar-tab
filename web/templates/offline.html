@@ -1,0 +1,32 @@
+{% from 'icons.html' import symbols -%}
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ summary.title }} · 弦谱离线看谱</title>
+  <style>{{ css|safe }}</style>
+  <style id="alphaTabStyle">
+    @font-face { font-family: alphaTab; src: url(data:font/woff2;base64,{{ music_font }}) format("woff2"); }
+    .at-surface * { cursor: default; vertical-align: top; overflow: visible; }
+    .at-surface-svg text { dominant-baseline: central; }
+    .at { font-family: alphaTab; font-size: 34px; line-height: 1; overflow: visible !important; }
+  </style>
+</head>
+<body class="offline">
+  {{ symbols() }}
+  <main class="shell">{% include "practice.html" %}</main>
+  <footer class="shell site-footer">
+    <span>弦谱 · 离线练习</span>
+    <details class="licenses">
+      <summary>alphaTab 1.3 · Bravura 许可与源码</summary>
+      <pre>{{ notices }}</pre>
+    </details>
+  </footer>
+  <script type="application/json" id="embedded-sounds">{{ sounds|tojson }}</script>
+  <script>{{ master|safe }}</script>
+  <script id="alphaTabSource">{{ engine|safe }}
+  </script>
+  <script>{{ player|safe }}</script>
+</body>
+</html>

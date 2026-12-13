@@ -1,134 +1,77 @@
-# Auto Guitar Tab · 吉他自动扒谱工具（纯 CPU 优化版）
+# 弦谱 · Auto Guitar Tab 2.1.0
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Python 3.11](https://img.shields.io/badge/Python-3.11-3776AB.svg)](https://www.python.org/)
-[![CPU Optimized](https://img.shields.io/badge/Inference-Pure%20CPU-success.svg)](#核心特性与-cpu-优化)
+把一段录音编成可以试听、慢练、打印的吉他谱。支持 MP3、WAV、FLAC、M4A，可在弹唱谱和独奏谱之间选择，提供和弦、变调夹建议、六线谱和五线谱。音频在本机 CPU 上处理。
 
-输入任意一段音乐音频（**流行弹唱歌曲、无吉他的钢琴曲/电子乐、纯人声清唱、或原声木吉他独奏**），自动生成包含 **小节和弦走向 + 六线谱（TAB）/五线谱 + 变调夹（Capo）与开放指法建议 + 右手分解/扫弦编排** 的吉他谱，支持在浏览器中直接交互看谱、切换木吉他实录音源与慢速跟练试听。
+![弦谱首页](docs/images/home.png)
 
----
+[练习页预览](docs/images/score.png) · [窄屏预览](docs/images/mobile.png) · [架构与优化方案](docs/ARCHITECTURE.md) · [发行验收](docs/RELEASE.md)
 
-## ✨ 功能亮点
+## 在 Windows 上开始
 
-- **流行弹唱与独奏双模式编排**
-  - **日常吉他弹唱谱（`lead`）**：自动识别歌曲段落（前奏旋律 + 主歌低把位分解和弦 + 副歌民谣上下扫弦），提取人声主旋律与伴奏和弦，输出左手常用和弦按法图与右手节奏型练习建议。
-  - **原版吉他声部扒谱（`guitar`）**：针对纯木吉他指弹/独奏音频，采用复音转录还原吉他声部。
-  - **智能自动判断（`auto`）**：根据分离后的人声与吉他轨能量占比自动选择最合适的出谱模式。
-- **智能调性与变调夹（Capo）推导**
-  - 融合独立 Bass 轨根音增强与 Viterbi 小节和弦平滑解码，抑制弱拍杂音乱跳。
-  - 自动计算最佳变调夹品位（如 `Eb` 调自动推荐 `Capo 3` 按 `C` 调指法、`Ab` 调推荐 `Capo 1` 按 `G` 调指法），并使用动态规划（DP）约束手掌跨度与把位平滑移动。
-- **开箱即用的网页端与离线独立看谱 HTML**
-  - 内置 FastAPI 网页端与 alphaTab 乐谱渲染引擎，预置钢弦民谣木吉他与古典尼龙弦两套高保真 SoundFont 音源，支持 `0.5x ~ 1.15x` 变速跟练、六线谱/五线谱切换与分轨独奏。
-  - 每次扒谱自动生成独立的 `tab_viewer.html`、`chord_sheet.txt`（纯文本和弦弹唱谱）、`output.atex`（alphaTex）与 `score.json`（统一中间层数据）。
+1. 准备 64 位 Python 3.11，建议使用 16 GB 内存并留出数 GB 磁盘空间。把 ZIP 解压到可写的本地目录，例如 `D:\GuitarTab`。尽量避免过长的路径。
+2. 双击 **`start.cmd`**。第一次会联网安装两个独立的 Python 环境，下载并校验分离模型，验证 FFmpeg 和模型推理。仅 CPU 版 PyTorch 就需要下载约 205 MB。首次安装可能需要十几分钟或更久，请保持窗口打开。
+3. 服务就绪后自动打开 [本机首页](http://127.0.0.1:8000/)。点击「山间晨光」可以直接看谱。要试完整流程，选择「试用示例音频」再点击「开始生成吉他谱」。
+4. 使用结束后在启动窗口按 `Ctrl+C`。后续双击会复用已经安装的环境和模型。
 
----
+**只想试弹**可以直接在 Chrome 或 Edge 打开发行目录旁的 `Auto-Guitar-Tab-2.1.0-demo.html`，无需安装 Python。请先将文件保存到磁盘，再用浏览器打开。
 
-## 🚀 快速开始
-
-### 环境要求
-
-- **操作系统**：Windows 10 / 11（PowerShell 一键脚本），或 Linux / macOS（手动创建虚拟环境）
-- **Python**：Python `3.11`（推荐通过官方安装包安装，确保 `py -3.11` 可用）
-- **硬件**：无需独立显卡（纯 CPU 即可运行，推荐 16GB 内存）
-
-### 1. 克隆仓库并初始化环境
-
-在 PowerShell 中运行以下命令，脚本会自动创建隔离的双虚拟环境（避免 Demucs 与 Basic Pitch 依赖冲突）并配置本地 `FFmpeg`：
+也可以分步运行。在 PowerShell 中切到项目目录后执行以下命令。
 
 ```powershell
-git clone https://github.com/kisorld/auto-guitar-tab.git
-cd auto-guitar-tab
 .\setup.ps1
+.\start_web.ps1 -Port 8000
 ```
 
-> **Linux / macOS 或手动安装**：可分别创建 `.venv-sep` 与 `.venv-amt` 两个 Python 3.11 虚拟环境，对应安装 `requirements-sep.txt` 与 `requirements-amt.txt`，并确保系统 `PATH` 中包含 `ffmpeg`。
+- 电脑上有 uv 时安装器会使用它。需要纯 pip 安装时执行 `.\setup.ps1 -UsePip`。已有 Python 3.11 且 PowerShell 限制执行脚本时，直接使用 `start.cmd`。
+- 端口占用时可运行 `.\start.cmd --port 8001`。加上 `--no-browser` 可以仅启动服务。PowerShell 对应命令为 `.\start_web.ps1 -Port 8001 -NoBrowser`。同一数据目录只允许一个服务进程运行。
+- 首次想暂缓下载分离模型时执行 `.\setup.ps1 -SkipModel`。完整混音首次分离仍需联网下载模型。默认安装完成后，标准流程可以离线使用。
+- 想在已有环境中验证依赖和默认模型时运行 `py -3.11 scripts/bootstrap.py --check`。安装位置移动后应重建两个虚拟环境，曲谱数据可以单独迁移。
 
-### 2. 启动网页版（推荐）
+## 出谱与练习
+
+| 录音 | 建议选项 | 得到什么 |
+| --- | --- | --- |
+| 不确定录音类型 | 智能识别 | 根据分离结果选择弹唱或独奏 |
+| 有人声的歌曲、键盘或乐队混音 | 弹唱谱，保留音轨分离 | 和弦伴奏、分解和弦和指弹参考轨 |
+| 单把吉他的干声 | 独奏谱，勾选跳过音轨分离 | 尽量保留原有节奏和复音关系 |
+| 很长的曲子 | 快速预览 | 默认先处理开头 60 秒，可再决定是否完整转录 |
+
+上传后可以离开进度页，在「我的曲谱」继续查看、搜索或收藏。任务可以取消，取消或失败后可重试。练习页支持切换音轨、钢弦与尼龙弦、六线谱与五线谱，速度范围为 0.5× 至 1.15×。点击和弦小节可跳转，开启循环后能指定起止小节。
+
+下载菜单提供独立 HTML、和弦 TXT、alphaTex、乐谱 JSON 和转码后的 WAV。HTML 可断网播放，包含合成音源，不含上传的原始录音。使用打印功能可通过浏览器保存 PDF。
+
+**识别结果是编配草稿。** 自由速度、弱起、密集鼓点、复杂和声或多把吉他叠奏都可能影响转录。请对照原曲校正，先试一段清晰的录音。
+
+## 曲谱库与隐私
+
+服务只监听 `127.0.0.1`。无需注册，默认通过当前浏览器的 HttpOnly Cookie 识别曲谱库。其他浏览器即使知道任务链接也不能直接读取。数据库、任务和缓存按环境隔离，浏览器之间使用独立工作区。能读取本机数据目录的系统用户仍能接触文件。请不要把此服务直接暴露到公网。
+
+- **换浏览器或清除 Cookie 前**，在「我的曲谱」底部保存一次性恢复文件。到同一数据目录的空曲谱库中选择该文件，原浏览器访问权随即失效。恢复后请重新保存。妥善保管文件，不要分享。
+- **更换电脑、移动数据目录或升级前**，先保存恢复文件并停止服务，备份整个 `data` 目录。浏览器凭据按环境和数据路径区分，移动目录后可用恢复文件重新打开原库。恢复文件本身不包含录音或曲谱。只想保留一首作品时，直接下载离线 HTML 即可。
+- 删除任务会清除其音频、曲谱、索引及最后一个引用释放后的缓存。删除最后一个任务也会让未使用的恢复文件失效。已经下载到浏览器的副本需要自行管理。
+- 旧版在根目录 `jobs/` 和 `cache/` 下的任务及命令行生成的作品保持独立。Web 服务不会自动把这些文件归给某一个浏览器。原有作品可通过本机文件打开或重新上传音频。
+
+## 命令行
 
 ```powershell
-.\start_web.ps1
+.\run.ps1 "D:\音乐\合奏.mp3" -Mode lead -Preview -PreviewSeconds 45
+.\run.ps1 "D:\音乐\木吉他.wav" -Mode guitar -SkipSeparation -Title "练习曲"
 ```
 
-启动后浏览器会自动打开 `http://127.0.0.1:8000`，拖入 `MP3 / WAV / FLAC / M4A` 音频即可在线扒谱、看谱与变速试听。
+等效的 Python 入口是 `.\.venv-amt\Scripts\python.exe pipeline.py --help`。命令行默认在 `jobs/<任务编号>/` 中写入 `summary.json`、`chord_sheet.txt`、`output.atex`、`score.json`、`tab_viewer.html` 和各阶段结果。
 
-### 3. 命令行一键出谱
+## 配置与排错
 
-```powershell
-# 快速预览模式（先截取前 60 秒验证效果，纯 CPU 约 35~50 秒出谱）
-.\run.ps1 "你的音乐.mp3" -Preview
+| 环境变量 | 默认值 | 用途 |
+| --- | --- | --- |
+| `AGT_ENV` | `production` | 可选 `development`、`test`，各有独立的 SQLite 文件和音频目录 |
+| `AGT_DATA_DIR` | 项目下的 `data` | 自定义存储父目录，建议使用绝对路径 |
+| `AGT_MAX_UPLOAD_MB` | 100 | 单次上传文件上限，按 1024² 字节计算 |
+| `AGT_MAX_DURATION_S` | 600 | 完整处理的音频时长上限，预览时截取开头 |
+| `AGT_MAX_PENDING` | 6 | 排队、运行和正在取消的任务总上限 |
 
-# 完整全曲扒谱（支持 -Mode auto / lead / guitar）
-.\run.ps1 "你的音乐.mp3" -Mode lead
+环境变量在启动服务前设置。速度、音源分离、指法和和弦参数由 [config.yaml](config.yaml) 控制。首次运行较慢，重复处理同一工作区、相同选项的录音会复用音轨和节拍缓存。健康检查地址是 [本机状态](http://127.0.0.1:8000/api/health)。
 
-# 纯单把吉他清录干声（跳过 Demucs 音源分离，几秒内出谱）
-.\run.ps1 "吉他独奏.wav" -SkipSeparation
-```
+遇到安装失败，请确认 Python 版本、网络及磁盘空间，再运行安装脚本。完整测试、打包命令、模型校验和已知限制见 [发行说明](docs/RELEASE.md)。
 
-每次运行完成后，结果保存在 `jobs/<任务ID>/` 目录下：
-- `tab_viewer.html`：独立看谱与试听网页（可直接双击在浏览器中打开）
-- `chord_sheet.txt`：带段落划分、和弦按法与右手节奏口诀的纯文本弹唱谱
-- `output.atex`：alphaTex 吉他谱源文件
-- `score.json`：统一乐谱中间层 JSON 数据
-
----
-
-## ⚡ 核心特性与 CPU 优化
-
-1. **轻量 CPU 版 PyTorch + Basic Pitch ONNX Runtime**：无需 NVIDIA 显卡，避免数 GB 的 CUDA 依赖。
-2. **Demucs 6 轨分离参数与线程调优**：采用 `htdemucs_6s` 分离 `vocals / guitar / bass / piano / drums / other`，默认限制 8 线程、`overlap=0.1`、`shifts=1`、`segment=7`，兼顾分离速度、内存占用与系统流畅度（均可在 [`config.yaml`](config.yaml) 中按需调整）。
-3. **S1 音源分离与 S2 节拍检测并行调度**：节拍与强拍对齐在音源分离的同时并行完成，不额外增加等待时间。
-4. **音频指纹缓存（`cache/`）**：同一首歌调整编排模式或参数二次生成时自动跳过音源分离，十余秒即可重新出谱。
-
----
-
-## 🗂️ 项目结构与扩展架构
-
-```text
-auto-guitar-tab/
-├── pipeline.py              # S0~S8 总调度流水线与独立 HTML 看谱器生成
-├── config.yaml              # CPU 线程、音源分离、和弦平滑与吉他指法参数配置
-├── utils_io.py              # 音频转码、FFmpeg 自动定位与中文路径安全读写
-├── stages/
-│   ├── sep/                 # S1 Demucs 6轨分离 & S2 节拍/强拍相位对齐
-│   └── amt/                 # S3~S6 预处理、pYIN/Basic Pitch 转录、Viterbi 和弦识别与中间层构建
-├── arrangers/
-│   ├── base.py              # 乐器编排抽象基类 BaseArranger
-│   └── guitar.py            # S7 变调夹选择、动态规划指法分配与弹唱/指弹多轨编排
-├── exporters/
-│   └── alphatex.py          # S8 alphaTex 乐谱与和弦图导出器
-├── web/
-│   ├── server.py            # FastAPI 后台服务与任务队列接口
-│   ├── index.html           # 网页端交互界面与 alphaTab 同步播放器
-│   ├── soundfonts/          # 内置钢弦民谣与古典尼龙弦木吉他 SoundFont 音源
-│   └── vendor/              # alphaTab 前端引擎与 WebAudio 原声木吉他母带总线
-├── tests/                   # 核心算法单元测试与合成测试音频生成器
-├── setup.ps1                # Windows PowerShell 一键环境安装脚本
-├── start_web.ps1            # 一键启动网页服务脚本
-└── run.ps1                  # 命令行快速扒谱脚本
-```
-
-### 后续扩展示例
-- **新增钢琴谱 / 简谱编排**：在 `arrangers/` 下继承 `BaseArranger` 实现处理 `score.json` 的新编排器。
-- **新增 MusicXML / Guitar Pro 导出**：在 `exporters/` 下添加对应格式导出模块。
-- **运行单元测试**：
-  ```powershell
-  .\.venv-amt\Scripts\pytest.exe
-  ```
-
----
-
-## 🙏 致谢与第三方开源组件
-
-本项目基于以下优秀的开源项目构建：
-- [Demucs](https://github.com/facebookresearch/demucs) — 多轨音乐音源分离
-- [Basic Pitch](https://github.com/spotify/basic-pitch) — 轻量多音高音乐转录（ONNX Runtime）
-- [librosa](https://github.com/librosa/librosa) — 音频特征、色度与 pYIN 基频分析
-- [Beat This!](https://github.com/CPJKU/beat_this) — 音乐节拍与强拍检测
-- [alphaTab](https://github.com/CoderLine/alphaTab) — 浏览器端六线谱/五线谱渲染与 SoundFont 合成器
-- [FastAPI](https://github.com/fastapi/fastapi) — Web 服务端框架
-
----
-
-## 📄 开源协议
-
-本项目基于 [MIT License](LICENSE) 开源。
+项目代码沿用 [MIT](LICENSE)。发行包中使用程序生成的两种吉他音色。第三方组件、原仓库录音音源与发行包的区别见 [第三方声明](THIRD_PARTY_NOTICES.md)。

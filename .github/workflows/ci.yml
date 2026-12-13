@@ -1,0 +1,74 @@
+name: Local release checks
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      PYTHONUTF8: "1"
+      AGT_ENV: test
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements-*.txt
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Install app and test dependencies
+        run: python -m pip install -r requirements-amt.txt -r requirements-dev.txt
+      - name: Check sources and local APIs
+        run: |
+          python -m ruff check .
+          node --check web/static/app.js
+          node --check web/static/player.js
+          node --check tests/check_playback.cjs
+          python -m pytest -q -m "not audio"
+      - name: Build and verify the distribution
+        run: python scripts/build_release.py
+      - name: Browser playback without a model
+        if: runner.os == 'Linux'
+        run: |
+          python -m playwright install --with-deps chromium
+          python tests/browser_smoke.py --demo dist/Auto-Guitar-Tab-*-demo.html
+
+  cpu:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      PYTHONUTF8: "1"
+      AGT_ENV: test
+      AGT_TEST_AUDIO: "1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Install both CPU environments and verify the model
+        run: python scripts/bootstrap.py --dev
+      - name: Run full audio and browser regressions
+        run: |
+          .\.venv-amt\Scripts\python.exe -m pytest -q
+          .\.venv-amt\Scripts\python.exe tests/browser_smoke.py --channel chrome --engine

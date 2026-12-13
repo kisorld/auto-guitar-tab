@@ -1,15 +1,13 @@
 """S4 音符识别模块：人声采用 pYIN 单音基频+音节切分追踪，器乐采用 Basic Pitch ONNX + Skyline/复音限制。"""
 from __future__ import annotations
 
-import os
-import shutil
+import logging
 import sys
-import tempfile
+from functools import lru_cache
 from pathlib import Path
 
 import librosa
 import numpy as np
-from scipy.ndimage import median_filter
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
@@ -18,65 +16,39 @@ if str(PROJECT_ROOT) not in sys.path:
 from utils_io import load_config, read_wav_safe
 
 
-def _is_ascii(s: str) -> bool:
+@lru_cache(maxsize=1)
+def basic_pitch_model():
+    """每个进程只初始化一次 CPU 推理会话，保留 ONNX 相关警告。"""
+    def relevant(record):
+        optional = ("Coremltools is not installed.", "tflite-runtime is not installed.", "Tensorflow is not installed.")
+        return not (record.pathname.endswith(("basic_pitch/__init__.py", "basic_pitch\\__init__.py"))
+                    and record.getMessage().startswith(optional))
+
+    logger = logging.getLogger()
+    logger.addFilter(relevant)
     try:
-        s.encode("ascii")
-        return True
-    except UnicodeEncodeError:
-        return False
+        import basic_pitch
+        from basic_pitch.inference import Model
+    finally:
+        logger.removeFilter(relevant)
 
-
-def _prepare_ascii_onnx_model() -> Path:
-    """确保优先使用 ONNX 模型且路径为纯 ASCII。"""
-    import basic_pitch
-    from basic_pitch import ICASSP_2022_MODEL_PATH
-
-    saved_dir = Path(basic_pitch.__file__).parent / "saved_models" / "icassp_2022"
-    onnx_direct = saved_dir / "nmp.onnx"
-    src = onnx_direct if onnx_direct.exists() else Path(str(ICASSP_2022_MODEL_PATH))
-
-    if src.exists() and _is_ascii(str(src)):
-        return src
-
-    if src.exists():
-        tmp_dir = Path(tempfile.gettempdir()) / "autotab_models"
-        tmp_dir.mkdir(parents=True, exist_ok=True)
-        dst = tmp_dir / src.name
-        if not dst.exists() or dst.stat().st_size != src.stat().st_size:
-            shutil.copy2(src, dst)
-        return dst
-
-    return Path(str(ICASSP_2022_MODEL_PATH))
+    model_path = Path(basic_pitch.__file__).parent / "saved_models" / "icassp_2022" / "nmp.onnx"
+    return Model(model_path)
 
 
 def _run_basic_pitch_raw(wav_path: Path, cfg: dict) -> list[dict]:
-    from basic_pitch.inference import Model, predict
+    model = basic_pitch_model()
+    from basic_pitch.inference import predict
 
-    model_path = _prepare_ascii_onnx_model()
-    model = Model(model_path)
-
-    cleanup_tmp: Path | None = None
-    infer_path = wav_path
-    if not _is_ascii(str(wav_path)):
-        tmp_fd, tmp_name = tempfile.mkstemp(suffix=".wav", prefix="autotab_bp_")
-        os.close(tmp_fd)
-        cleanup_tmp = Path(tmp_name)
-        shutil.copy2(wav_path, cleanup_tmp)
-        infer_path = cleanup_tmp
-
-    try:
-        _, _, note_events = predict(
-            infer_path,
-            model_or_model_path=model,
-            onset_threshold=float(cfg.get("onset_threshold", 0.52)),
-            frame_threshold=float(cfg.get("frame_threshold", 0.32)),
-            minimum_note_length=float(cfg.get("min_note_length_ms", 100)),
-            minimum_frequency=float(cfg.get("min_frequency_hz", 75.0)),
-            maximum_frequency=float(cfg.get("max_frequency_hz", 1350.0)),
-        )
-    finally:
-        if cleanup_tmp is not None and cleanup_tmp.exists():
-            cleanup_tmp.unlink(missing_ok=True)
+    _, _, note_events = predict(
+        wav_path,
+        model_or_model_path=model,
+        onset_threshold=float(cfg.get("onset_threshold", 0.52)),
+        frame_threshold=float(cfg.get("frame_threshold", 0.32)),
+        minimum_note_length=float(cfg.get("min_note_length_ms", 100)),
+        minimum_frequency=float(cfg.get("min_frequency_hz", 75.0)),
+        maximum_frequency=float(cfg.get("max_frequency_hz", 1350.0)),
+    )
 
     raw_notes = []
     for ev in note_events:
@@ -186,7 +158,6 @@ def transcribe_vocal_pyin(wav_path: Path, cfg: dict | None = None) -> list[dict]
         midi_cont[valid] = 69.0 + 12.0 * np.log2(f0[valid] / 440.0)
 
         # 对有效连续帧做 5 帧中值滤波，滤除声门爆破音和滑音毛刺
-        filled = np.where(valid, midi_cont, 0.0)
         # 仅在局部有效窗口做中值平滑
         smoothed = midi_cont.copy()
         for i in range(seg_len):

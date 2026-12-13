@@ -1,0 +1,43 @@
+{% from "icons.html" import icon, symbols -%}
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f6f8f6">
+  <title>{% block title %}自动扒谱{% endblock %} · 弦谱 Auto Guitar Tab</title>
+  <link rel="icon" href="/static/mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/style.css?v={{ version }}">
+  <script src="/static/app.js?v={{ version }}" defer></script>
+  {% block head %}{% endblock %}
+</head>
+<body>
+  {{ symbols() }}
+  <a class="skip" href="#main">跳到主要内容</a>
+  <header class="site-header">
+    <div class="shell nav-wrap">
+      <a href="/" class="brand" aria-label="弦谱首页"><img src="/static/mark.svg" alt="" width="36" height="38"><strong>弦谱</strong><span>Auto Guitar Tab</span></a>
+      <nav aria-label="主导航">
+        {% for key, url, glyph, label in [('home','/','wave','开始扒谱'),('library','/library','library','我的曲谱'),('guide','/guide','book','使用指南')] %}
+        <a href="{{ url }}" {% if active == key %}aria-current="page"{% endif %}>{{ icon(glyph,18) }}{{ label }}</a>
+        {% endfor %}
+      </nav>
+      <div class="local" title="音频仅在本机处理"><i></i>本地运行</div>
+    </div>
+  </header>
+  <main id="main" class="shell">{% block body %}{% endblock %}</main>
+  <footer class="shell site-footer">
+    <span>{{ icon('shield',16) }}音频仅在本机处理</span>
+    <a href="https://github.com/kisorld/auto-guitar-tab" target="_blank" rel="noopener noreferrer" aria-label="查看 GitHub 仓库">Auto Guitar Tab · v{{ version }}</a>
+  </footer>
+  <div id="notice" role="status" hidden></div>
+  <dialog id="confirm-dialog" aria-labelledby="confirm-title">
+    <h2 id="confirm-title">删除曲谱？</h2>
+    <p>将从本机删除《<strong id="confirm-name"></strong>》的音频、曲谱和任务记录，删除后无法恢复。</p>
+    <form method="dialog" class="actions">
+      <button class="btn" value="cancel" autofocus>保留</button>
+      <button class="btn danger" value="confirm">确认删除</button>
+    </form>
+  </dialog>
+</body>
+</html>

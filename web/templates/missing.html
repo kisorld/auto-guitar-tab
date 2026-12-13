@@ -1,0 +1,10 @@
+{% extends "base.html" %}
+{% block title %}找不到页面{% endblock %}
+{% block body %}
+<section class="surface empty missing">
+  <span class="music-tile">{{ icon('search',32) }}</span>
+  <h1>找不到这个页面或曲谱</h1>
+  <p>链接可能已失效，或曲谱属于另一个浏览器。请在创建它的浏览器中查看。</p>
+  <div class="actions"><a class="btn" href="/">开始扒谱</a><a class="btn primary" href="/library">我的曲谱</a></div>
+</section>
+{% endblock %}

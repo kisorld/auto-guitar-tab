@@ -142,6 +142,10 @@ def decode_chords_viterbi(
             r = metas[state_i]["root"]
             scores[state_i, :] += bass_root_boost * bass_unit[r, :] * bass_active
 
+    # CQT normalizes each frame, including nearly silent codec noise. Its pitch
+    # classes are unreliable below the configured silence threshold.
+    if no_chord_threshold > 0:
+        scores[:24] *= np.minimum(1.0, rel_energy / no_chord_threshold)
     scores[24, :] = np.where(rel_energy < no_chord_threshold, 1.20, -0.80)
 
     dp = np.zeros((n_states, n_beats), dtype=float)
@@ -209,6 +213,26 @@ def decode_chords_viterbi(
     return chords
 
 
+def _active_beat_count(rms: np.ndarray, frames: np.ndarray, silence_ratio: float) -> int:
+    """Exclude trailing silence and a short, fading release across a beat line."""
+    active = np.flatnonzero(rms > rms.max() * silence_ratio)
+    if not len(active):
+        return 0
+    end = int(active[-1]) + 1
+    count = min(len(frames) - 1, int(np.searchsorted(frames, end, side="left")))
+    if count < 2:
+        return count
+    start, stop = frames[count - 1 : count + 1]
+    # Keep any new attack, including a soft pluck followed by a long silence.
+    if 0 < end - start <= (stop - start) / 2:
+        recent = rms[max(0, start - (stop - start) // 2) : start]
+        tail = rms[max(0, start - 2) : end]
+        future_peak = np.maximum.accumulate(tail[::-1])[::-1]
+        if len(recent) and tail.max() < recent.max() and np.all(tail >= 0.82 * future_peak):
+            count -= 1
+    return count
+
+
 def analyze_harmony(
     harmony_wav: Path,
     beats: list[float],
@@ -216,6 +240,7 @@ def analyze_harmony(
     downbeats: list[float] | None = None,
     beats_per_bar: int = 4,
     bass_wav: Path | None = None,
+    reduce_high_melody: bool = False,
 ) -> dict:
     cfg = load_config()["harmony"]
     y, sr = read_wav_safe(harmony_wav, target_sr=22050, mono=True)
@@ -226,7 +251,16 @@ def analyze_harmony(
 
     hop_length = 512
     tuning = librosa.estimate_tuning(y=y, sr=sr)
-    chroma = librosa.feature.chroma_cqt(y=y, sr=sr, hop_length=hop_length, tuning=tuning)
+    if reduce_high_melody:
+        # A high lead line can turn a sustained triad into a spurious chord
+        # change. Keep the low/middle accompaniment prominent, using one CQT.
+        spectrum = np.abs(librosa.cqt(y=y, sr=sr, hop_length=hop_length, tuning=tuning,
+                                      n_bins=7 * 36, bins_per_octave=36))
+        spectrum[4 * 36:] *= 0.55
+        chroma = librosa.feature.chroma_cqt(C=spectrum, sr=sr, bins_per_octave=36)
+        del spectrum
+    else:
+        chroma = librosa.feature.chroma_cqt(y=y, sr=sr, hop_length=hop_length, tuning=tuning)
     rms = librosa.feature.rms(y=y, hop_length=hop_length)[0]
 
     bass_chroma_full: np.ndarray | None = None
@@ -249,6 +283,8 @@ def analyze_harmony(
     valid_beats = beat_arr[beat_arr <= (len(y) / sr + 0.05)]
     if len(valid_beats) < 2:
         valid_beats = np.array([0.0, len(y) / sr])
+    elif len(y) / sr - valid_beats[-1] > 0.05:
+        valid_beats = np.append(valid_beats, len(y) / sr)
 
     first_bar_beat_idx = 0
     if downbeats and len(downbeats) > 0:
@@ -257,7 +293,8 @@ def analyze_harmony(
     beat_frames = librosa.time_to_frames(valid_beats, sr=sr, hop_length=hop_length)
     beat_frames = np.clip(beat_frames, 0, chroma.shape[1])
 
-    n_intervals = max(1, len(beat_frames) - 1)
+    silence_ratio = float(cfg.get("no_chord_threshold", 0.08))
+    n_intervals = _active_beat_count(rms, beat_frames, silence_ratio)
     beat_chroma = np.zeros((12, n_intervals), dtype=float)
     beat_energy = np.zeros(n_intervals, dtype=float)
     beat_bass_chroma = np.zeros((12, n_intervals), dtype=float) if bass_chroma_full is not None else None
@@ -285,7 +322,7 @@ def analyze_harmony(
         bar_start_penalty=float(cfg.get("bar_start_change_penalty", 1.05)),
         half_bar_penalty=float(cfg.get("half_bar_change_penalty", 1.85)),
         weak_beat_penalty=float(cfg.get("weak_beat_change_penalty", 4.50)),
-        no_chord_threshold=float(cfg.get("no_chord_threshold", 0.08)),
+        no_chord_threshold=silence_ratio,
     )
 
     max_be = float(np.percentile(beat_energy, 95)) + 1e-8 if len(beat_energy) > 0 else 1.0

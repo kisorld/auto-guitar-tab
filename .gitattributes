@@ -1,0 +1,14 @@
+* text=auto
+*.py text eol=lf
+*.html text eol=lf
+*.css text eol=lf
+*.js text eol=lf
+*.ps1 text eol=crlf
+*.cmd text eol=crlf
+*.sh text eol=lf
+*.sf2 binary
+*.woff binary
+*.woff2 binary
+*.otf binary
+*.webp binary
+*.png binary

@@ -2,16 +2,14 @@
 from __future__ import annotations
 
 import argparse
-import os
 import sys
 import time
+from importlib.util import find_spec
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
-
-os.environ.setdefault("TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD", "1")
 
 import librosa
 import numpy as np
@@ -146,6 +144,8 @@ def _complete_beat_grid(
     beats: np.ndarray,
     downbeats: np.ndarray,
     duration_s: float,
+    *,
+    extend_start: bool = True,
 ) -> tuple[list[float], list[float], float, list[int]]:
     """补齐开头/结尾节拍点并推断 BPM 与拍号。"""
     beats = np.unique(np.round(np.asarray(beats, dtype=float), 4))
@@ -178,7 +178,7 @@ def _complete_beat_grid(
     first_beat = float(beats[0])
     prepend = []
     cur = first_beat - period
-    while cur >= 0.0:
+    while extend_start and cur >= 0.0:
         prepend.append(cur)
         cur -= period
     prepend.reverse()
@@ -231,7 +231,69 @@ def _beats_with_beat_this(y: np.ndarray, sr: int, allow_download: bool = False) 
     return np.asarray(beats, dtype=float), np.asarray(downbeats, dtype=float)
 
 
+def _regular_beat_grid(y: np.ndarray, sr: int, *, solo: bool = False) -> tuple[np.ndarray, np.ndarray] | None:
+    """Fit a pulse to consistent attacks. Isolated guitar can have a silent lead-in.
+
+    Spectral flux has two comparable peaks per pluck (attack and release).
+    Rising RMS measures only attacks. Reject variable-tempo or ambiguous input
+    and leave the general case to the existing onset and chroma tracker.
+    """
+    hop = max(1, round(sr / 100))
+    count = len(y) // hop
+    if count < 200:
+        return None
+    frames = y[: count * hop].reshape(count, hop)
+    rms = np.sqrt(np.mean(frames ** 2, axis=1))
+    attack = np.maximum(0, rms - np.pad(rms, (4, 0))[:-4])
+    if attack.max() < 1e-4:
+        return None
+    peaks = sp_signal.find_peaks(np.pad(attack, (1, 1)), distance=15, prominence=attack.max() * 0.35)[0] - 1
+    times = peaks * (hop / sr)
+    if len(times) < 9:
+        return None
+    if times[0] > 0.075 or times[-1] < len(y) / sr - 1.6:
+        if not solo or len(times) < 12:
+            return None
+        # Do not trim a quieter intro or ending that the peak picker skipped.
+        floor = rms.max() * 0.06
+        if np.any(rms[:max(0, peaks[0] - 8)] > floor) or np.any(rms[peaks[-1] + 160:] > floor):
+            return None
+
+    gaps = np.diff(times)
+    # Allow skipped pulses but require enough adjacent hits to identify the unit.
+    short = np.percentile(gaps, 20)
+    units = np.rint(gaps / short).astype(int)
+    if not (0.16 <= short <= 1.2) or units.min() < 1 or units.max() > 3 or np.mean(units == 1) < 0.33:
+        return None
+    ticks = np.r_[0, np.cumsum(units)]
+    period, offset = np.polyfit(ticks, times, 1)
+    # Allow small differences in pluck timing only when both the local spacing
+    # and the global pulse are stable. Keep rubato and swing on the general path.
+    steady = solo and len(times) >= 12 and np.median(np.abs(gaps / (units * period) - 1)) < 0.10
+    tolerance = min(0.090, 0.22 * period) if steady else 0.035
+    if np.max(np.abs(times - (offset + ticks * period))) > tolerance:
+        return None
+
+    # Very fast pulses are eighth notes. At slower speeds, only halve with
+    # evidence of recurring strong/weak accents, independent of the first hit.
+    strength = attack[peaks]
+    even = strength[ticks % 4 == 2]
+    odd = strength[ticks % 2 == 1]
+    accented = (len(even) >= 3 and len(odd) >= 3 and np.median(even) > np.median(odd) * 1.3)
+    if period < 0.38 or (period < 0.58 and accented):
+        period *= 2
+    bpm = 60 / period
+    if abs(bpm - round(bpm)) < 0.2:
+        period = 60 / round(bpm)
+    origin = max(0, offset - hop / sr) if solo and times[0] > 0.075 else 0.0
+    beats = np.arange(origin, len(y) / sr, period)
+    return beats, beats[::4]
+
+
 def _beats_with_librosa(y: np.ndarray, sr: int) -> tuple[np.ndarray, np.ndarray]:
+    regular = _regular_beat_grid(y, sr)
+    if regular is not None:
+        return regular
     hop = 512
     onset_env = librosa.onset.onset_strength(y=y, sr=sr, hop_length=hop)
     tempo, beat_frames = librosa.beat.beat_track(onset_envelope=onset_env, sr=sr, hop_length=hop, start_bpm=96.0)
@@ -251,17 +313,16 @@ def _beats_with_librosa(y: np.ndarray, sr: int) -> tuple[np.ndarray, np.ndarray]
 
 
 def run_beat_analysis(input_wav: Path, out_json: Path, threads: int = 2) -> dict:
-    try:
-        import torch
-        torch.set_num_threads(max(1, threads))
-    except ImportError:
-        pass
     t0 = time.perf_counter()
     y, sr = read_wav_safe(input_wav, target_sr=22050, mono=True)
     duration_s = float(len(y)) / sr
 
     backend = "beat_this"
     try:
+        if find_spec("beat_this") is None:
+            raise ImportError("使用 librosa 分析节拍与强拍")
+        import torch
+        torch.set_num_threads(max(1, threads))
         raw_beats, raw_downbeats = _beats_with_beat_this(y, sr)
         if len(raw_beats) < 2:
             raise ValueError("检测节拍过少")
@@ -278,7 +339,23 @@ def run_beat_analysis(input_wav: Path, out_json: Path, threads: int = 2) -> dict
         print(f"[S2] {exc}", flush=True)
         raw_beats, raw_downbeats = _beats_with_librosa(y, sr)
 
-    beats, downbeats, bpm, time_sig = _complete_beat_grid(raw_beats, raw_downbeats, duration_s)
+    return _save_grid(raw_beats, raw_downbeats, duration_s, backend, t0, out_json)
+
+
+def try_regular_beats(y: np.ndarray, sr: int, out_json: Path) -> bool:
+    """Reuse the already decoded solo track if strict pulse detection succeeds."""
+    t0 = time.perf_counter()
+    regular = _regular_beat_grid(y, sr, solo=True)
+    if regular is None:
+        return False
+    _save_grid(*regular, len(y) / sr, "regular_pulses", t0, out_json)
+    return True
+
+
+def _save_grid(raw_beats, raw_downbeats, duration_s, backend, t0, out_json):
+    beats, downbeats, bpm, time_sig = _complete_beat_grid(
+        raw_beats, raw_downbeats, duration_s, extend_start=backend != "regular_pulses"
+    )
     elapsed = time.perf_counter() - t0
     result = {
         "backend": backend,

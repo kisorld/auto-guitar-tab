@@ -36,7 +36,7 @@ def decompose_ticks(ticks: int) -> list[tuple[int, int, bool]]:
 
 
 def _escape_quote(text: str) -> str:
-    return text.replace("\\", "/").replace('"', "'")
+    return " ".join(text.splitlines()).replace("\\", "/").replace('"', "'")
 
 
 def _format_chord_diagram_directive(diag: dict) -> str:
@@ -218,7 +218,9 @@ def _render_single_track_bars(
             sec_prefix = f'\\section "{m_tag}" "{m_txt}" '
         elif sec_info and len(sec_info) == 1:
             sec_prefix = f'\\section "{_escape_quote(str(sec_info[0]))}" '
-        out_lines.append(sec_prefix + " ".join(tokens) + " |")
+        # A final pipe starts an extra, empty measure in alphaTab.
+        divider = " |" if b_idx + 1 < num_bars else ""
+        out_lines.append(sec_prefix + " ".join(tokens) + divider)
     return out_lines
 
 

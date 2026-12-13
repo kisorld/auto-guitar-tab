@@ -5,6 +5,7 @@ cpu:
   demucs_model: "htdemucs_6s"
   demucs_overlap: 0.1       # 降低分段重叠率以减少约 15% CPU 计算量
   demucs_shifts: 1          # 保持为 1，避免翻倍耗时
+  demucs_seed: 0            # 固定分离起点，便于同一录音重建缓存后复现结果
   demucs_segment: 7         # 分段长度（秒），控制 16GB 内存占用
   analysis_sr: 22050        # 后续识别统一降采样率，加速特征计算
 

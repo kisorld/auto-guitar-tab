@@ -1,0 +1,57 @@
+{% from 'icons.html' import icon %}
+{% macro cover(style) -%}
+<svg class="cover {{ style }}" viewBox="0 0 72 72" aria-hidden="true">
+  {% if style == "sea" %}
+    <path fill="#b6dddf" d="M0 0h72v72H0z"/><circle cx="23" cy="26" r="11" fill="#fff2c9"/>
+    <path d="M0 35q16-3 36 0t36 0v37H0" fill="#5097aa"/>
+    <path d="M0 49q15-6 28 0t44-3v26H0" fill="#2c788f"/>
+    <path d="M0 56q31 2 42-5t30 0v21H0" fill="#1c526a"/>
+    <path d="M45 11v26H29q9-10 16-26m3 9 7 16h-7" fill="#fffbe3"/>
+    <path d="M31 39h26l-4 4H36" fill="#173c50"/>
+    <path d="M12 39h12m-9 4h6m23 4h11M6 53h8m31 5h16m-33 4h8" stroke="#dbf5ec" opacity=".8"/>
+  {% elif style == "sun" %}
+    <path fill="#f5c295" d="M0 0h72v72H0z"/><circle cx="43" cy="27" r="15" fill="#ffefbc"/>
+    <path d="M0 20 47 43l25-16v45H0" fill="#c3754c"/><path d="M0 29 38 45l34-5v32H0" fill="#974c33"/>
+    <path d="M0 49 36 44l36-1v29H0" fill="#633434"/>
+    <path d="M34 44q26 4 5 10T31 72h21Q28 64 45 55T34 44" fill="#ffc782"/>
+    <path d="m12 18 4-2 4 2m4-4 3-1 3 2" stroke="#834932" fill="none"/>
+  {% else %}
+    <path fill="#cfe3ca" d="M0 0h72v72H0z"/><circle cx="46" cy="21" r="13" fill="#fff2c3"/>
+    <path d="M0 27 12 20l13 9 11-6 20 12 16-11v48H0" fill="#7eaf8f"/>
+    <path d="M0 34q15-11 37 1t35-3v40H0" fill="#428874"/>
+    <path d="M0 50q29-15 43-6t29-3v31H0" fill="#286957"/>
+    <path d="M0 62 9 49H5l7-12H9l6-15 6 15h-3l7 12h-4l7 8 8-10h-4l5-9h-2l4-10 5 10h-2l5 9h-4l8 11 21-4v18H0" fill="#164d41"/>
+  {% endif %}
+</svg>
+{%- endmacro %}
+{% macro example_list(examples) -%}
+<div class="examples">
+{% for slug, item in examples.items() %}
+  <a class="example-card" href="/examples/{{ slug }}">
+    {{ cover(item.cover) }}
+    <span class="card-text"><strong>{{ item.title }}</strong><small>{{ item.type }}<em>·</em>{{ item.bpm }} BPM</small></span>
+    <span class="circle">{{ icon('play',17) }}</span>
+  </a>
+{% endfor %}
+</div>
+{%- endmacro %}
+{% macro job_list(items, query="") -%}
+<div class="job-list surface">
+  {% for job in items %}
+  <div class="job-row" data-job="{{ job.job_id }}" data-state="{{ job.status }}">
+    <a href="/jobs/{{ job.job_id }}{{ query }}" class="job-main">
+      <span class="music-tile">{{ icon('music' if job.status=='done' else 'wave',22) }}</span>
+      <span class="card-text"><strong>{{ job.title }}</strong><small>
+      {% if job.meta is defined %}{{ "吉他独奏" if job.meta.mode == "ORIGINAL" else "吉他弹唱" }} · {{ job.meta.bpm|round|int }} BPM · {{ job.meta.num_bars }} 小节
+      {% else %}{{ {"auto":"智能识别","guitar":"吉他独奏","lead":"吉他弹唱"}[job.prefer_mode] }}{% endif %}{{ " · 预览" if job.preview else "" }}</small></span>
+      <time datetime="{{ job.created_at }}">{{ job.created_at[:10] }}</time>
+      <span class="status {{ job.status }}">{{ {"queued":"排队中","running":"处理中","done":"已完成","error":"失败","cancelling":"取消中","cancelled":"已取消"}[job.status] }}{{ ' ' ~ job.progress ~ '%' if job.status=='running' else '' }}</span>
+    </a>
+    <button type="button" class="icon-btn favorite" aria-label="{{ '取消收藏' if job.favorite else '收藏' }}《{{ job.title }}》" title="{{ '取消收藏' if job.favorite else '收藏' }}" aria-pressed="{{ 'true' if job.favorite else 'false' }}" data-favorite="{{ job.job_id }}">{{ icon('star',19) }}</button>
+    {% if job.status in ("done","error","cancelled") %}
+    <button type="button" class="icon-btn delete" aria-label="删除《{{ job.title }}》" title="删除" data-delete="{{ job.job_id }}" data-title="{{ job.title }}">{{ icon('trash',18) }}</button>
+    {% else %}<a href="/jobs/{{ job.job_id }}{{ query }}" class="icon-btn" aria-label="查看任务进度">{{ icon('next',18) }}</a>{% endif %}
+  </div>
+  {% endfor %}
+</div>
+{%- endmacro %}

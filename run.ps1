@@ -12,12 +12,13 @@ param(
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Py = "$Root\.venv-amt\Scripts\python.exe"
+if (-not (Test-Path -LiteralPath $Py)) { throw "Run setup.ps1 first." }
 
 $ArgsList = @("$Root\pipeline.py", $AudioPath, "--mode", $Mode)
 if ($Preview) {
     $ArgsList += "--preview"
     $ArgsList += "--preview-seconds"
-    $ArgsList += "$PreviewSeconds"
+    $ArgsList += $PreviewSeconds.ToString([cultureinfo]::InvariantCulture)
 }
 if ($SkipSeparation) {
     $ArgsList += "--skip-separation"
@@ -27,4 +28,5 @@ if ($Title -ne "") {
     $ArgsList += $Title
 }
 
-& $Py @ArgsList
+& $Py -X utf8 @ArgsList
+if ($LASTEXITCODE -ne 0) { throw "Transcription failed with exit code $LASTEXITCODE." }

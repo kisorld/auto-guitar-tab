@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import random
 import sys
 import time
 from pathlib import Path
@@ -11,12 +12,11 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-os.environ.setdefault("TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD", "1")
-
 import librosa
 import numpy as np
 import torch
 
+from stages.sep.model import NAME, prepare_model
 from utils_io import load_config, read_wav_safe, save_json, write_wav_safe
 
 
@@ -24,6 +24,7 @@ def run_separation(
     input_wav: Path,
     out_dir: Path,
     threads: int | None = None,
+    progress_file: Path | None = None,
 ) -> dict:
     cfg = load_config()["cpu"]
     num_threads = threads or int(cfg.get("torch_threads", 8))
@@ -35,6 +36,7 @@ def run_separation(
     from demucs.pretrained import get_model
 
     model_name = str(cfg.get("demucs_model", "htdemucs_6s"))
+    local_repo = PROJECT_ROOT / ".models" / "demucs"
     overlap = float(cfg.get("demucs_overlap", 0.1))
     shifts = int(cfg.get("demucs_shifts", 1))
     segment = float(cfg.get("demucs_segment", 7))
@@ -42,7 +44,12 @@ def run_separation(
 
     t0 = time.perf_counter()
     print(f"[S1] 加载 Demucs 模型: {model_name} (CPU 线程={num_threads})", flush=True)
-    model = get_model(model_name)
+    if model_name == NAME:
+        model = get_model(model_name, repo=prepare_model())
+    elif (local_repo / f"{model_name}.yaml").is_file():
+        model = get_model(model_name, repo=local_repo)
+    else:
+        model = get_model(model_name)
     model.cpu()
     model.eval()
 
@@ -62,12 +69,34 @@ def run_separation(
     wav_norm = (wav - mean) / std
 
     # htdemucs 的最大训练 segment 一般约 7.8s，超出则不传或限制在模型上限内
-    max_seg = getattr(model, "segment", None)
+    max_seg = getattr(model, "max_allowed_segment", getattr(model, "segment", None))
     use_seg = segment
     if max_seg is not None:
         use_seg = min(float(segment), float(max_seg))
 
+    # Use completed model segments, not a timer, for long-track progress.
+    stride = int((1 - overlap) * int(target_sr * use_seg))
+    last_percent = -1
+
+    def progress(event):
+        nonlocal last_percent
+        if progress_file is None or event["state"] != "end":
+            return
+        repeats = max(1, shifts)
+        before = event["model_idx_in_bag"] * repeats + event["shift_idx"]
+        current = min(1.0, (event["segment_offset"] + stride) / wav.shape[-1])
+        percent = int(100 * (before + current) / (event["models"] * repeats))
+        if percent > last_percent:
+            try:
+                save_json(progress_file, {"percent": percent})
+                last_percent = percent
+            except OSError:
+                # Progress is optional. A busy status file must not abort inference.
+                pass
+
     print(f"[S1] 开始分离音轨 (overlap={overlap}, shifts={shifts}, segment={use_seg:.1f}s)...", flush=True)
+    # Demucs chooses an input offset at random. S1 owns this child process.
+    random.seed(int(cfg.get("demucs_seed", 0)))
     with torch.no_grad():
         sources = apply_model(
             model,
@@ -76,7 +105,8 @@ def run_separation(
             shifts=shifts,
             split=True,
             overlap=overlap,
-            progress=True,
+            progress=progress_file is None,
+            callback=progress if progress_file else None,
             num_workers=0,
             segment=use_seg,
         )[0]
@@ -113,8 +143,9 @@ def main() -> None:
     parser.add_argument("--input", required=True, type=Path, help="输入标准 WAV 文件")
     parser.add_argument("--out-dir", required=True, type=Path, help="输出音轨目录")
     parser.add_argument("--threads", type=int, default=None, help="PyTorch CPU 线程数")
+    parser.add_argument("--progress-file", type=Path, help="向调度进程报告已完成的分离进度")
     args = parser.parse_args()
-    run_separation(args.input, args.out_dir, threads=args.threads)
+    run_separation(args.input, args.out_dir, threads=args.threads, progress_file=args.progress_file)
 
 
 if __name__ == "__main__":

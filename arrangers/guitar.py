@@ -76,6 +76,7 @@ BASS_WALK_TRANSITIONS: dict[tuple[str, str], tuple[int, int]] = {
 }
 
 SECTION_LABELS_CN: dict[str, tuple[str, str]] = {
+    "ORIGINAL": ("独奏", "原版吉他声部"),
     "INTRO": ("前奏", "前奏引子"),
     "VERSE": ("主歌", "分解伴奏"),
     "CHORUS": ("副歌", "民谣扫弦"),
@@ -1348,6 +1349,21 @@ class GuitarArranger(BaseArranger):
 
         max_event_tick = max((e["start_tick"] + e["dur_ticks"] for e in pure_melody_events), default=0)
         max_chord_tick = max((c["end_tick"] for c in shaped_chords), default=0)
+        # Ignore a weak sustain at the end of an otherwise complete measure.
+        # Keep any new attack or chord, even if it is very quiet.
+        last_bar = (max_chord_tick // ticks_per_bar) * ticks_per_bar
+        energy = meta.get("beat_energy", [])
+        if (last_bar and 0 < max_chord_tick - last_bar <= base_ticks_per_beat
+                and shaped_chords[-1]["start_tick"] < last_bar
+                and len(energy) and energy[-1] < 0.25
+                and (not pure_melody_events or pure_melody_events[-1]["start_tick"] < last_bar)):
+            shaped_chords[-1]["end_tick"] = max_chord_tick = last_bar
+        # A final note's short release tail should not create an otherwise empty bar.
+        boundary = (max_event_tick // ticks_per_bar) * ticks_per_bar
+        if (0 < max_event_tick - boundary <= 2 and max_chord_tick <= boundary
+                and pure_melody_events and pure_melody_events[-1]["start_tick"] < boundary):
+            pure_melody_events[-1]["dur_ticks"] = boundary - pure_melody_events[-1]["start_tick"]
+            max_event_tick = boundary
         total_ticks = max(ticks_per_bar, max_event_tick, max_chord_tick)
         num_bars = int(np.ceil(total_ticks / ticks_per_bar))
 
@@ -1451,6 +1467,8 @@ class GuitarArranger(BaseArranger):
             "verse_pattern": verse_tip,
             "chorus_pattern": chorus_tip,
         }
+        if mode == "ORIGINAL":
+            practice_guide = {"tempo_tier": tier}
 
         return {
             "instrument": "guitar",

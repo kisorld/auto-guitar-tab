@@ -1,0 +1,11 @@
+{% extends "base.html" %}
+{% block title %}{{ summary.title }}{% endblock %}
+{% block head %}
+  <script src="/vendor/acoustic_master.js" defer></script>
+  <script src="/vendor/alphatab/alphaTab.min.js" defer></script>
+  <script src="/static/player.js?v={{ version }}" defer></script>
+{% endblock %}
+{% block body %}
+<a class="back" href="{{ '/' if demo else back }}">{{ icon('back',18) }}{{ "返回首页" if demo else "我的曲谱" }}</a>
+{% include "practice.html" %}
+{% endblock %}

@@ -1,0 +1,55 @@
+{% extends "base.html" %}
+{% from "cards.html" import job_list %}
+{% block title %}我的曲谱{% endblock %}
+{% block body %}
+<div class="page-head">
+  <div><h1>我的曲谱</h1><p>曲谱保存在本机，默认按浏览器隔离。清除 Cookie 前，请保存恢复文件。</p></div>
+  <a class="btn primary" href="/">{{ icon('plus',18) }}新建曲谱</a>
+</div>
+<form class="filters" action="/library" method="get" id="filters">
+  <div class="filter-list">
+    {% for key, label in [('all','全部'),('favorite','收藏'),('done','已完成'),('active','进行中'),('error','失败'),('cancelled','已取消')] %}
+    <a href="?state={{ key }}&amp;q={{ q|urlencode }}" {% if state==key %}aria-current="true"{% endif %}>{{ label }}</a>
+    {% endfor %}
+  </div>
+  <div class="query">
+    <input type="hidden" name="state" value="{{ state }}">
+    <input type="search" placeholder="搜索曲名" name="q" value="{{ q }}" aria-label="搜索曲名" maxlength="100">
+    <button class="icon-btn" type="submit" aria-label="搜索">{{ icon('search',18) }}</button>
+  </div>
+</form>
+{% if items %}
+{{ job_list(items, query) }}
+<div class="pages">
+  <span>共 {{ total }} 首</span>
+  {% if pages > 1 %}
+    {% if current > 1 %}<a class="link" href="?p={{ current-1 }}&amp;state={{ state }}&amp;q={{ q|urlencode }}">上一页</a>{% endif %}
+    <span>{{ current }} / {{ pages }}</span>
+    {% if current < pages %}<a class="link" href="?p={{ current+1 }}&amp;state={{ state }}&amp;q={{ q|urlencode }}">下一页</a>{% endif %}
+  {% endif %}
+</div>
+{% else %}
+<section class="surface empty">
+  <span class="music-tile">{{ icon('folder',32) }}</span>
+  {% if q or state != "all" or current > 1 %}
+  <h2>没有符合条件的曲谱</h2><p>换个关键词，或清除筛选条件。</p><a class="btn" href="/library">查看全部曲谱</a>
+  {% else %}
+  <h2>还没有曲谱</h2><p>上传一首歌后，就能在这里查看进度、收藏和下载。</p><a class="btn primary" href="/">开始扒谱{{ icon('forward',17) }}</a>
+  {% endif %}
+</section>
+{% endif %}
+{% set empty_library = not total and not q and state == "all" %}
+<details class="recovery surface">
+  <summary>{{ icon("shield",18) }}{{ "恢复本机曲谱库" if empty_library else "保存本机曲谱库的恢复文件" }}{{ icon("down",16) }}</summary>
+  {% if empty_library %}
+  <p>换浏览器或清除 Cookie 后，选择之前保存的 TXT 恢复文件。恢复成功后，原浏览器将失去访问权，已使用的文件会失效。</p>
+  <input id="recovery-file" type="file" accept=".txt" hidden>
+  <button id="restore-library" class="btn" type="button">{{ icon('folder',18) }}选择恢复文件</button>
+  {% else %}
+  <p>持有此文件的人可以在这台电脑上接管整个曲谱库，请妥善保管。文件仅能使用一次，再次保存后旧文件会失效。</p>
+  <button id="save-recovery" class="btn" type="button">{{ icon('download',18) }}保存恢复文件</button>
+  {% endif %}
+  <p>此文件仅用于恢复同一数据目录的访问权，不包含乐谱和音频。要带走曲谱，请在练习页下载离线网页。</p>
+  <p class="error" id="recovery-error" role="alert" hidden></p>
+</details>
+{% endblock %}

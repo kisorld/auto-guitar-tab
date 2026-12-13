@@ -1,17 +1,12 @@
-﻿param(
-    [int]$Port = 8000
+param(
+    [ValidateRange(1, 65535)]
+    [int]$Port = 8000,
+    [switch]$NoBrowser
 )
-
-$ErrorActionPreference = 'Stop'
-$Root = Split-Path -Parent $MyInvocation.MyCommand.Path
-Set-Location $Root
-$Py = "$Root\.venv-amt\Scripts\python.exe"
-
-# 自动清理同端口残留的旧版后台进程，确保最新代码与静态路由生效
-Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue | ForEach-Object {
-    Stop-Process -Id $_.OwningProcess -Force -ErrorAction SilentlyContinue
-}
-
-Write-Host "正在启动吉他自动扒谱网页端: http://127.0.0.1:$Port" -ForegroundColor Green
-Start-Process "http://127.0.0.1:$Port"
-& $Py -m uvicorn web.server:app --host 127.0.0.1 --port $Port --app-dir $Root
+$ErrorActionPreference = "Stop"
+$python = "$PSScriptRoot\.venv-amt\Scripts\python.exe"
+if (-not (Test-Path -LiteralPath $python)) { throw "Run setup.ps1 first or double-click start.cmd." }
+$arguments = @("$PSScriptRoot\scripts\serve.py", "--port", $Port)
+if (-not $NoBrowser) { $arguments += "--open" }
+& $python -X utf8 @arguments
+if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 130) { throw "Server startup failed. See the message above." }

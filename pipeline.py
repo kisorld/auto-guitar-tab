@@ -1,13 +1,17 @@
 """总调度流水线：串联 S0~S8，支持分离缓存隔离、S1/S2 并行、弹唱/原版模式选择、和弦总览与独立看谱网页生成。"""
+
 from __future__ import annotations
 
 import argparse
-import html
-import json
+import math
+import os
+import re
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
+from contextlib import ExitStack
 from datetime import datetime
 from pathlib import Path
 from typing import Callable
@@ -18,11 +22,12 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from arrangers.guitar import GuitarArranger
 from exporters.alphatex import export_alphatex
+from exporters.viewer import write_viewer
 from stages.amt.build_score import build_score_json
 from stages.amt.harmony import analyze_harmony
 from stages.amt.preprocess import preprocess_audio
 from stages.amt.select_track import select_and_transcribe
-from utils_io import load_config, load_json, read_wav_safe, save_json, write_wav_safe
+from utils_io import AudioInputError, load_config, load_json, read_wav_safe, save_json, write_wav_safe
 
 ProgressCallback = Callable[[int, str], None]
 
@@ -31,24 +36,32 @@ def _get_sep_python() -> Path:
     sep_py = PROJECT_ROOT / ".venv-sep" / "Scripts" / "python.exe"
     if sep_py.exists():
         return sep_py
-    return Path(sys.executable)
+    posix_py = PROJECT_ROOT / ".venv-sep" / "bin" / "python"
+    return posix_py if posix_py.exists() else Path(sys.executable)
 
 
 def _format_chord_grid_text(arranged: dict) -> str:
     """生成带段落划分、常用和弦按法与右手弹唱节奏型口诀的纯文本弹唱谱。"""
     meta = arranged["meta"]
     capo = meta["capo"]
-    capo_line = f"Capo {capo} 品 (按 {meta['shape_key']} 调指法)" if capo > 0 else f"免变调夹 (按 {meta['shape_key']} 调指法)"
+    capo_line = (
+        f"Capo {capo} 品 (按 {meta['shape_key']} 调指法)"
+        if capo > 0
+        else f"免变调夹 (按 {meta['shape_key']} 调指法)"
+    )
     diags = arranged.get("chord_diagrams", [])
     grips_line = "  ".join(f"{d['name']}({d['grip_text']})" for d in diags) if diags else "标准开放和弦"
     p_guide = meta.get("practice_guide", {})
+    mode = "吉他独奏谱" if meta["mode"] == "ORIGINAL" else "吉他弹唱练习谱"
     header = [
-        f"曲名: {meta['title']}  [日常吉他弹唱练习谱]",
+        f"曲名: {meta['title']}  [{mode}]",
         f"原调: {meta['original_key']}  |  弹奏指法: {capo_line}  |  速度: {meta['bpm']} BPM ({meta['time_signature'][0]}/{meta['time_signature'][1]})",
         f"本曲和弦按法 (6->1弦): {grips_line}",
-        f"右手练习建议: {p_guide.get('verse_pattern', '主歌 53231323 分解')}  |  {p_guide.get('chorus_pattern', '副歌 ↓ ↓↑ ‿↑↓↑ 扫弦')}",
-        "-" * 72,
     ]
+    patterns = list(dict.fromkeys(p_guide[k] for k in ("verse_pattern", "chorus_pattern") if p_guide.get(k)))
+    if patterns:
+        header.append("右手练习建议: " + "  |  ".join(patterns))
+    header.append("-" * 72)
     bars = arranged.get("bar_chords", [])
     rows: list[str] = []
     cur_sec_bars: list[dict] = []
@@ -77,239 +90,105 @@ def _format_chord_grid_text(arranged: dict) -> str:
     return "\n".join(header + rows) + "\n"
 
 
-def _generate_standalone_viewer(atex_text: str, arranged: dict, summary: dict, out_html: Path) -> None:
-    """生成包含【小节和弦弹唱总览】+【alphaTab 五线谱/六线谱同步播放】的独立 HTML。"""
-    atex_json = json.dumps(atex_text, ensure_ascii=False)
-    bars_json = json.dumps(arranged.get("bar_chords", []), ensure_ascii=False)
-    diags_json = json.dumps(arranged.get("chord_diagrams", []), ensure_ascii=False)
-    guide_json = json.dumps(arranged["meta"].get("practice_guide", {}), ensure_ascii=False)
-    title_esc = html.escape(str(summary["title"]))
-    mode_desc = "原版吉他声部" if summary["mode"] == "ORIGINAL" else "日常吉他弹唱谱 (前奏 + 主歌分解 + 副歌扫弦)"
-    meta_line = (
-        f"原调: {summary['original_key']} | "
-        f"{'变调夹 Capo ' + str(summary['capo']) + ' 品' if summary['capo'] > 0 else '免变调夹'} "
-        f"(按 {summary['shape_key']} 调指法) | "
-        f"BPM: {summary['bpm']} | 模式: {mode_desc}"
-    )
-    html_doc = f"""<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-  <meta charset="UTF-8" />
-  <title>{title_esc} - 吉他谱</title>
-  <script src="../../web/vendor/acoustic_master.js"></script>
-  <script src="../../web/vendor/alphatab/alphaTab.min.js"></script>
-  <style>
-    body {{ font-family: "Microsoft YaHei", system-ui, sans-serif; margin: 0; background: #f1f5f9; color: #0f172a; }}
-    header {{ background: #0f172a; color: #fff; padding: 16px 28px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; position: sticky; top: 0; z-index: 100; }}
-    .meta {{ font-size: 13px; color: #cbd5e1; margin-top: 4px; }}
-    .controls {{ display: flex; gap: 10px; align-items: center; }}
-    button, select {{ padding: 8px 14px; border-radius: 6px; border: none; font-size: 14px; cursor: pointer; }}
-    button.primary {{ background: #2563eb; color: white; font-weight: 600; }}
-    button.primary:hover {{ background: #1d4ed8; }}
-    .wrap {{ max-width: 1140px; margin: 20px auto; padding: 0 16px; }}
-    .card {{ background: #fff; border-radius: 10px; box-shadow: 0 2px 12px rgba(0,0,0,0.05); padding: 18px 22px; margin-bottom: 18px; }}
-    .chord-grid {{ display: grid; grid-template-columns: repeat(auto-fill, minmax(135px, 1fr)); gap: 8px; margin-top: 10px; }}
-    .chord-cell {{ border: 1px solid #e2e8f0; border-radius: 6px; padding: 6px 10px; background: #f8fafc; font-size: 14px; }}
-    .chord-cell.sec-chorus {{ background: #eff6ff; border-color: #bfdbfe; }}
-    .chord-cell .bn {{ font-size: 11px; color: #64748b; margin-right: 6px; }}
-    .chord-cell .cn {{ font-weight: 700; color: #1d4ed8; }}
-    .sec-tag {{ font-size: 10px; background: #dbeafe; color: #1e40af; border-radius: 4px; padding: 1px 5px; margin-right: 4px; font-weight: 600; }}
-    .practice-tips {{ margin-top: 8px; padding: 8px 12px; background: #f8fafc; border-radius: 8px; border: 1px solid #e2e8f0; font-size: 13px; color: #334155; line-height: 1.65; }}
-    .at-cursor-bar {{ background: rgba(255, 242, 0, 0.25); }}
-    .at-cursor-beat {{ background: rgba(37, 99, 235, 0.8); width: 3px; }}
-  </style>
-</head>
-<body>
-  <header>
-    <div>
-      <div style="font-size:18px;font-weight:700;">{title_esc}</div>
-      <div class="meta">{html.escape(meta_line)}</div>
-    </div>
-    <div class="controls">
-      <select id="sfSel" title="切换高保真原声木吉他实录音源">
-        <option value="steel" selected>民谣木吉他 (Seagull 钢弦实录 HD)</option>
-        <option value="nylon">古典木吉他 (西班牙尼龙弦 · 电容麦 HD)</option>
-      </select>
-      <select id="trackSel" title="切换吉他谱分轨"></select>
-      <select id="staveSel" title="切换六线谱/五线谱显示">
-        <option value="tab" selected>纯吉他六线谱 (带节拍连线)</option>
-        <option value="scoretab">五线谱 + 六线谱 (均带节拍连线)</option>
-      </select>
-      <button class="primary" id="playBtn" disabled>加载吉他音源中...</button>
-      <button id="stopBtn">停止</button>
-      <select id="speedSel">
-        <option value="0.5">0.5x 慢速拆解</option>
-        <option value="0.75">0.75x 慢练</option>
-        <option value="0.85">0.85x 舒适跟唱</option>
-        <option value="0.9">0.9x 微慢跟练</option>
-        <option value="1" selected>1.0x 原速</option>
-        <option value="1.15">1.15x</option>
-      </select>
-    </div>
-  </header>
-  <div class="wrap">
-    <div class="card">
-      <div style="font-weight:700;font-size:15px;">弹唱练习指南 &amp; 小节和弦走向（按 {html.escape(str(summary['shape_key']))} 调开放指法弹奏）</div>
-      <div class="practice-tips" id="practiceTips"></div>
-      <div class="chord-grid" id="chordGrid"></div>
-    </div>
-    <div class="card"><div id="alphaTab"></div></div>
-  </div>
-  <script>
-    const bars = {bars_json};
-    const diags = {diags_json};
-    const guide = {guide_json};
-    const gripHtml = diags.length
-      ? `<div><b>左手本曲和弦 (6→1弦)：</b>` + diags.map(d => `<code style="background:#e2e8f0;padding:1px 6px;border-radius:4px;margin-right:6px;">${{d.name}}: ${{d.grip_text}}</code>`).join('') + `</div>`
-      : '';
-    const patHtml = guide.verse_pattern
-      ? `<div><b>右手弹唱节奏型：</b>${{guide.verse_pattern}} &nbsp;|&nbsp; ${{guide.chorus_pattern || ''}}</div>`
-      : '';
-    document.getElementById('practiceTips').innerHTML = gripHtml + patHtml;
-    document.getElementById('chordGrid').innerHTML = bars.map(b => {{
-      const badge = b.section_start && b.section_cn ? `<span class="sec-tag">${{b.section_cn}}</span>` : '';
-      const cls = b.section === 'CHORUS' ? 'chord-cell sec-chorus' : 'chord-cell';
-      return `<div class="${{cls}}"><span class="bn">#${{b.bar}}</span>${{badge}}<span class="cn">${{b.display}}</span></div>`;
-    }}).join('');
-    const texData = {atex_json};
-    const isHttpProto = window.location.protocol.startsWith('http');
-    const api = new alphaTab.AlphaTabApi(document.getElementById('alphaTab'), {{
-      core: {{
-        fontDirectory: '../../web/vendor/alphatab/font/',
-        useWorkers: isHttpProto
-      }},
-      display: {{
-        staveProfile: 'Tab'
-      }},
-      notation: {{
-        rhythmMode: 'ShowWithBars',
-        rhythmHeight: 22,
-        elements: {{
-          effectLetRing: false,
-          effectDynamics: false
-        }}
-      }},
-      player: {{
-        enablePlayer: true,
-        enableCursor: true,
-        enableUserInteraction: true
-      }}
-    }});
-    const playBtn = document.getElementById('playBtn');
-    const trackSel = document.getElementById('trackSel');
-    const sfSel = document.getElementById('sfSel');
-    function syncActiveTrackPlayback() {{
-      if (!api || !api.score || !api.score.tracks || !api.score.tracks.length) return;
-      const idx = Math.max(0, Math.min(api.score.tracks.length - 1, parseInt(trackSel.value || '0', 10) || 0));
-      api.score.tracks.forEach((tr, i) => {{
-        const active = (i === idx);
-        api.changeTrackMute([tr], !active);
-        api.changeTrackSolo([tr], active);
-      }});
-    }}
-    api.scoreLoaded.on((score) => {{
-      trackSel.innerHTML = score.tracks.map((t, i) => `<option value="${{i}}">${{t.name}}</option>`).join('');
-      trackSel.value = '0';
-      syncActiveTrackPlayback();
-    }});
-    trackSel.onchange = (e) => {{
-      const idx = parseInt(e.target.value, 10);
-      if (api.score && api.score.tracks[idx]) {{
-        api.renderTracks([api.score.tracks[idx]]);
-        syncActiveTrackPlayback();
-      }}
-    }};
-    document.getElementById('staveSel').onchange = (e) => {{
-      api.settings.display.staveProfile = e.target.value === 'tab' ? 3 : 1;
-      api.settings.notation.rhythmMode = 2;
-      api.updateSettings();
-      api.render();
-    }};
-    api.midiLoaded.on(() => syncActiveTrackPlayback());
-    api.playerReady.on(() => {{
-      syncActiveTrackPlayback();
-      playBtn.disabled = false;
-      playBtn.textContent = '播放 / 暂停';
-    }});
-    playBtn.onclick = () => api.playPause();
-    document.getElementById('stopBtn').onclick = () => api.stop();
-    document.getElementById('speedSel').onchange = (e) => {{ api.playbackSpeed = parseFloat(e.target.value); }};
-    api.tex(texData);
+class PipelineCancelled(Exception):
+    """Cooperative stop at stage boundaries or while waiting on child processes."""
 
-    const sfCache = {{}};
-    async function decodeBase64OffThread(b64) {{
-      try {{
-        // 利用浏览器底层 C++ 异步解码 data URL，彻底避免主线程百万次 charCodeAt 循环卡顿
-        const res = await fetch('data:application/octet-stream;base64,' + b64);
-        const buf = await res.arrayBuffer();
-        return new Uint8Array(buf);
-      }} catch (_) {{
-        const bin = atob(b64);
-        const len = bin.length;
-        const bytes = new Uint8Array(len);
-        const chunk = 262144;
-        for (let offset = 0; offset < len; offset += chunk) {{
-          const end = Math.min(offset + chunk, len);
-          for (let i = offset; i < end; i++) bytes[i] = bin.charCodeAt(i);
-          if (end < len) await new Promise(r => setTimeout(r, 0));
-        }}
-        return bytes;
-      }}
-    }}
-    function loadOfflineSf(kind) {{
-      playBtn.disabled = true;
-      playBtn.textContent = '加载木吉他音源...';
-      if (sfCache[kind]) {{
-        api.loadSoundFont(sfCache[kind], false);
-        return;
-      }}
-      const isNylon = kind === 'nylon';
-      if (isHttpProto) {{
-        const httpSfUrl = isNylon
-          ? '../../web/soundfonts/studio_classical_nylon_hd.sf2'
-          : '../../web/soundfonts/studio_acoustic_steel_hd.sf2';
-        fetch(httpSfUrl).then(r => r.arrayBuffer()).then(buf => {{
-          const bytes = new Uint8Array(buf);
-          sfCache[kind] = bytes;
-          api.loadSoundFont(bytes, false);
-        }});
-        return;
-      }}
-      const scriptUrl = isNylon
-        ? '../../web/soundfonts/studio_classical_nylon_hd_sf2.js'
-        : '../../web/soundfonts/studio_acoustic_steel_hd_sf2.js';
-      const varName = isNylon ? 'STUDIO_NYLON_SF2_B64' : 'STUDIO_STEEL_SF2_B64';
-      const sfScript = document.createElement('script');
-      sfScript.async = true;
-      sfScript.src = scriptUrl;
-      sfScript.onload = async () => {{
-        const b64 = window[varName];
-        delete window[varName];
-        if (b64) {{
-          const bytes = await decodeBase64OffThread(b64);
-          sfCache[kind] = bytes;
-          api.loadSoundFont(bytes, false);
-        }}
-      }};
-      document.body.appendChild(sfScript);
-    }}
-    sfSel.onchange = () => {{
-      api.pause();
-      loadOfflineSf(sfSel.value);
-    }};
-    // 等谱面完全绘制完成后，再非阻塞异步加载 4.3MB 轻量母带木吉他音源（开网页与滚动全程零卡顿）
-    let initialSfTriggered = false;
-    api.postRenderFinished.on(() => {{
-      if (!initialSfTriggered) {{
-        initialSfTriggered = true;
-        setTimeout(() => loadOfflineSf('steel'), 40);
-      }}
-    }});
-  </script>
-</body>
-</html>
-"""
-    out_html.write_text(html_doc, encoding="utf-8")
+
+def _run_stages(commands: list[tuple[str, list[str]]], check_cancel: Callable[[], None]) -> None:
+    """Keep S1 and S2 parallel without blocking on either child's stdout."""
+    with ExitStack() as stack:
+        children = []
+        try:
+            for name, command in commands:
+                log = stack.enter_context(tempfile.TemporaryFile())
+                proc = subprocess.Popen(
+                    command, stdout=log, stderr=subprocess.STDOUT, env={**os.environ, "PYTHONUTF8": "1"}
+                )
+                children.append((name, proc, log))
+            deadline = time.monotonic() + 3600
+            while children:
+                check_cancel()
+                if time.monotonic() > deadline:
+                    raise TimeoutError("音源分离或节拍分析超时")
+                for item in children.copy():
+                    name, proc, log = item
+                    if proc.poll() is None:
+                        continue
+                    log.seek(max(0, log.tell() - 8192))
+                    tail = log.read().decode("utf-8", errors="replace").strip()
+                    if proc.returncode:
+                        raise RuntimeError(f"{name} 执行失败 ({proc.returncode}): {tail}")
+                    print(tail, flush=True)
+                    children.remove(item)
+                if children:
+                    time.sleep(0.3)
+        finally:
+            for _, proc, _ in children:
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait()
+
+
+def _read_cache(path: Path) -> dict:
+    try:
+        data = load_json(path)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _valid_stems(directory: Path, model: str, skip: bool, duration: float, sr: int) -> bool:
+    import soundfile as sf
+
+    meta = _read_cache(directory / "stems_meta.json")
+    if skip:
+        if meta.get("mode") != "bypass_separation":
+            return False
+        names = ("guitar",)
+    else:
+        stems = meta.get("stems")
+        if (
+            meta.get("model") != model
+            or not isinstance(stems, dict)
+            or not {"vocals", "guitar"} <= stems.keys()
+        ):
+            return False
+        names = tuple(stems)
+    for name in names:
+        if not re.fullmatch("[a-zA-Z0-9_-]+", name):
+            return False
+        path = directory / f"{name}.wav"
+        if path.is_symlink() or not path.is_file():
+            return False
+        try:
+            info = sf.info(path)
+        except (OSError, RuntimeError, ValueError):
+            return False
+        if info.samplerate != sr or info.channels != 1 or abs(info.duration - duration) > 0.05:
+            return False
+    return True
+
+
+def _valid_beats(meta: dict, duration: float) -> bool:
+    def number(value):
+        return isinstance(value, (int, float)) and math.isfinite(value)
+
+    bpm, seconds, signature = (meta.get(key) for key in ("bpm", "duration_s", "time_signature"))
+    if not number(bpm) or bpm <= 0 or not number(seconds) or abs(seconds - duration) > 0.05:
+        return False
+    if (
+        not isinstance(signature, list)
+        or len(signature) != 2
+        or not all(type(n) is int and n > 0 for n in signature)
+    ):
+        return False
+    for key, minimum in (("beats", 2), ("downbeats", 1)):
+        grid = meta.get(key)
+        if not isinstance(grid, list) or len(grid) < minimum or not all(map(number, grid)):
+            return False
+        if any(a >= b for a, b in zip(grid, grid[1:])):
+            return False
+    return True
 
 
 def run_pipeline(
@@ -321,12 +200,24 @@ def run_pipeline(
     prefer_mode: str = "auto",
     title: str | None = None,
     progress_cb: ProgressCallback | None = None,
+    *,
+    jobs_root: Path | None = None,
+    cache_root: Path | None = None,
+    duration_limit: int | None = None,
+    create_viewer: bool = True,
+    cancel_cb: Callable[[], bool] | None = None,
+    cache_cb: Callable[[str], None] | None = None,
 ) -> dict:
     """运行完整吉他扒谱流程并返回结果摘要。"""
     t_start = time.perf_counter()
     cfg = load_config()
 
+    def check_cancel() -> None:
+        if cancel_cb and cancel_cb():
+            raise PipelineCancelled
+
     def report(pct: int, msg: str) -> None:
+        check_cancel()
         print(f"[{pct:3d}%] {msg}", flush=True)
         if progress_cb is not None:
             progress_cb(pct, msg)
@@ -335,42 +226,46 @@ def run_pipeline(
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         job_id = f"{stamp}_{uuid.uuid4().hex[:6]}"
 
-    job_dir = PROJECT_ROOT / "jobs" / job_id
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", job_id):
+        raise ValueError("无效的任务编号")
+    job_dir = (jobs_root or PROJECT_ROOT / "jobs") / job_id
     job_dir.mkdir(parents=True, exist_ok=True)
 
     max_sec = None
     if preview:
-        max_sec = preview_seconds or float(cfg["preview"].get("default_seconds", 60.0))
+        max_sec = (
+            float(cfg["preview"].get("default_seconds", 60.0)) if preview_seconds is None else preview_seconds
+        )
+        if not 0 < max_sec < float("inf"):
+            raise ValueError("预览时长必须为正数")
+        if duration_limit is not None:
+            max_sec = min(max_sec, duration_limit)
 
-    report(5, "S0 正在转码音频并检查本地缓存...")
+    report(5, "正在读取音频，检查本机缓存…")
     prep = preprocess_audio(
         audio_path,
         job_dir,
         preview_seconds=max_sec,
         skip_separation=skip_separation,
+        duration_limit=duration_limit,
     )
     fingerprint = prep["fingerprint"]
     input_wav = Path(prep["input_wav"])
     song_title = title or Path(audio_path).stem
 
-    cache_dir = PROJECT_ROOT / "cache" / fingerprint
+    if cache_cb:
+        cache_cb(fingerprint)
+    cache_dir = (cache_root or PROJECT_ROOT / "cache") / fingerprint
     cached_stems_dir = cache_dir / "stems"
     cached_beats_json = cache_dir / "beats.json"
 
-    # 校验缓存必须真正包含合法分离结果（若是完整分离模式，必须存在 vocals.wav 等多轨，杜绝旧直通污染）
     stems_meta_file = cached_stems_dir / "stems_meta.json"
-    stems_ready = False
-    if stems_meta_file.exists():
-        meta_obj = load_json(stems_meta_file)
-        if skip_separation:
-            stems_ready = (cached_stems_dir / "guitar.wav").exists()
-        else:
-            stems_ready = (
-                meta_obj.get("mode") != "bypass_separation"
-                and (cached_stems_dir / "vocals.wav").exists()
-                and (cached_stems_dir / "guitar.wav").exists()
-            )
-    beats_ready = cached_beats_json.exists()
+    analysis_sr = int(cfg["cpu"].get("analysis_sr", 22050))
+    stems_ready = _valid_stems(
+        cached_stems_dir, cfg["cpu"]["demucs_model"], skip_separation, prep["duration_s"], analysis_sr
+    )
+    beats_ready = _valid_beats(_read_cache(cached_beats_json), prep["duration_s"])
+    cache_hit = bool(stems_ready and beats_ready)
 
     sep_py = _get_sep_python()
     sep_script = PROJECT_ROOT / "stages" / "sep" / "separate.py"
@@ -378,85 +273,94 @@ def run_pipeline(
     cpu_threads = int(cfg["cpu"].get("torch_threads", 8))
 
     if skip_separation and not stems_ready:
-        report(20, "已启用纯吉他单轨直通（仅限无伴奏单把吉他录音），正在准备音轨...")
+        report(10, "正在准备吉他独奏音轨…")
         cached_stems_dir.mkdir(parents=True, exist_ok=True)
-        y_mono, sr_a = read_wav_safe(input_wav, target_sr=int(cfg["cpu"].get("analysis_sr", 22050)), mono=True)
+        y_mono, sr_a = read_wav_safe(input_wav, target_sr=analysis_sr, mono=True)
         write_wav_safe(cached_stems_dir / "guitar.wav", y_mono, sr_a)
         save_json(stems_meta_file, {"mode": "bypass_separation"})
         stems_ready = True
-
-    procs: list[tuple[str, subprocess.Popen]] = []
-    cache_dir.mkdir(parents=True, exist_ok=True)
-
-    if stems_ready and beats_ready:
-        report(55, f"命中本地音轨缓存 ({fingerprint})，直接复用分离结果！")
-    else:
-        if not stems_ready:
-            report(12, f"S1 启动 Demucs 6 轨音源分离 (纯 CPU {cpu_threads} 线程优化，整曲首次约需 1~3 分钟)...")
-            p_sep = subprocess.Popen(
-                [
-                    str(sep_py),
-                    str(sep_script),
-                    "--input",
-                    str(input_wav),
-                    "--out-dir",
-                    str(cached_stems_dir),
-                    "--threads",
-                    str(cpu_threads),
-                ],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-            )
-            procs.append(("S1 音源分离", p_sep))
-
         if not beats_ready:
-            report(15, "S2 并行启动节拍、半速纠错与和声强拍对齐...")
-            p_beats = subprocess.Popen(
-                [
-                    str(sep_py),
-                    str(beats_script),
-                    "--input",
-                    str(input_wav),
-                    "--out",
-                    str(cached_beats_json),
-                    "--threads",
-                    "2",
-                ],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
+            from stages.sep.beats import try_regular_beats
+
+            beats_ready = try_regular_beats(y_mono, sr_a, cached_beats_json)
+        del y_mono
+
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    commands = []
+    if cache_hit:
+        report(55, "已找到相同录音，正在复用音轨与节拍。")
+    else:
+        progress_file = job_dir / ".separation-progress.json"
+        if not stems_ready:
+            progress_file.unlink(missing_ok=True)
+            report(12, "正在分离人声和乐器音轨，首次使用需要加载模型…")
+            commands.append(
+                (
+                    "音源分离",
+                    [
+                        str(sep_py),
+                        str(sep_script),
+                        "--input",
+                        str(input_wav),
+                        "--out-dir",
+                        str(cached_stems_dir),
+                        "--threads",
+                        str(cpu_threads),
+                        "--progress-file",
+                        str(progress_file),
+                    ],
+                )
             )
-            procs.append(("S2 节拍分析", p_beats))
+        if not beats_ready:
+            report(15, "正在分离音轨并分析节拍…" if not stems_ready else "正在分析节拍与强拍…")
+            commands.append(
+                (
+                    "节拍分析",
+                    [
+                        str(sep_py),
+                        str(beats_script),
+                        "--input",
+                        str(input_wav),
+                        "--out",
+                        str(cached_beats_json),
+                        "--threads",
+                        "2",
+                    ],
+                )
+            )
+        last_progress = 15
 
-        for name, proc in procs:
-            output_lines = []
-            if proc.stdout is not None:
-                for line in proc.stdout:
-                    clean = line.strip()
-                    if clean:
-                        output_lines.append(clean)
-                        print(f"  {clean}", flush=True)
-            ret = proc.wait()
-            if ret != 0:
-                tail = "\n".join(output_lines[-15:])
-                raise RuntimeError(f"{name} 执行失败 (退出码 {ret}):\n{tail}")
+        def monitor():
+            nonlocal last_progress
+            check_cancel()
+            if stems_ready:
+                return
+            percent = _read_cache(progress_file).get("percent")
+            if isinstance(percent, int) and 0 <= percent <= 100:
+                overall = 15 + int(38 * percent / 100)
+                if overall > last_progress:
+                    report(overall, "正在分离人声、吉他和伴奏…" if percent < 100 else "正在保存分离音轨…")
+                    last_progress = overall
 
-        report(58, "S1/S2 音源分离与节拍分析完成，已写入缓存。")
+        if commands:
+            try:
+                _run_stages(commands, monitor)
+                monitor()
+            finally:
+                progress_file.unlink(missing_ok=True)
+        report(58, "音轨与节拍分析完成。")
 
     beats_info = load_json(cached_beats_json)
     save_json(job_dir / "beats.json", beats_info)
 
     effective_mode = "guitar" if skip_separation and prefer_mode == "auto" else prefer_mode
-    report(65, f"S3/S4 正在提取旋律与音符 (模式={effective_mode})...")
+    report(65, "正在提取旋律与音符…")
     selection_info = select_and_transcribe(cached_stems_dir, job_dir, prefer_mode=effective_mode)
     notes = load_json(job_dir / "notes.json")
+    if not notes and selection_info["mode"] == "ORIGINAL":
+        raise AudioInputError("未识别到可用的吉他音符，请尝试弹唱模式或更清晰的录音。")
 
-    report(80, "S5 正在融合 Bass 根音与伴奏色度识别调性及小节和弦...")
+    report(80, "正在识别调性和每小节的和弦…")
     bass_wav_p = Path(selection_info["bass_wav"]) if selection_info.get("bass_wav") else None
     harmony_info = analyze_harmony(
         harmony_wav=Path(selection_info["harmony_wav"]),
@@ -465,9 +369,11 @@ def run_pipeline(
         downbeats=beats_info["downbeats"],
         beats_per_bar=int(beats_info["time_signature"][0]),
         bass_wav=bass_wav_p,
+        reduce_high_melody=selection_info["mode"] == "LEAD"
+        and selection_info["harmony_source"] == "accompaniment_mix",
     )
 
-    report(86, "S6 正在构建统一中间层 Score JSON...")
+    report(86, "正在对齐音符和节拍…")
     score_json_path = job_dir / "score.json"
     score = build_score_json(
         title=song_title,
@@ -478,12 +384,14 @@ def run_pipeline(
         out_path=score_json_path,
     )
 
-    report(92, "S7 正在计算变调夹、连音节奏与吉他最优指法 (Viterbi DP)...")
+    report(92, "正在编排指法、节奏和变调夹位置…")
     arranger = GuitarArranger()
     arranged = arranger.arrange(score)
+    if not any(track["events"] for track in arranged["tracks"]):
+        raise AudioInputError("没有识别到可演奏的音符或和弦，请换用更清晰的录音。")
     save_json(job_dir / "arranged_guitar.json", arranged)
 
-    report(96, "S8 正在导出和弦总览、alphaTex 吉他谱与网页预览器...")
+    report(96, "正在生成和弦谱和六线谱…")
     atex_path = job_dir / "output.atex"
     atex_text = export_alphatex(arranged, out_path=atex_path)
 
@@ -495,7 +403,7 @@ def run_pipeline(
         "job_id": job_id,
         "title": song_title,
         "fingerprint": fingerprint,
-        "cache_hit": bool(stems_ready and beats_ready and not procs),
+        "cache_hit": cache_hit,
         "preview": preview,
         "duration_s": prep["duration_s"],
         "bpm": arranged["meta"]["bpm"],
@@ -517,12 +425,14 @@ def run_pipeline(
             "alphatex": str(atex_path),
             "chord_sheet": str(chord_txt_path),
             "score_json": str(score_json_path),
-            "viewer_html": str(job_dir / "tab_viewer.html"),
         },
     }
-    _generate_standalone_viewer(atex_text, arranged, summary, job_dir / "tab_viewer.html")
+    if create_viewer:
+        write_viewer(atex_text, summary, job_dir / "tab_viewer.html")
+        summary["files"]["viewer_html"] = str(job_dir / "tab_viewer.html")
+    summary["elapsed_sec"] = round(time.perf_counter() - t_start, 2)
     save_json(job_dir / "summary.json", summary)
-    report(100, f"吉他谱生成完成！总耗时 {total_elapsed:.1f}s -> {job_dir / 'tab_viewer.html'}")
+    report(100, f"吉他谱生成完成！总耗时 {summary['elapsed_sec']:.1f}s")
     return summary
 
 
@@ -537,7 +447,9 @@ def main() -> None:
         default="auto",
         help="出谱模式: auto(默认智能判断) / lead(弹唱和弦+主旋律谱) / guitar(原版复音吉他声部)",
     )
-    parser.add_argument("--skip-separation", action="store_true", help="跳过音源分离（仅限无伴奏单把吉他纯干声！）")
+    parser.add_argument(
+        "--skip-separation", action="store_true", help="跳过音源分离（仅限无伴奏单把吉他纯干声！）"
+    )
     parser.add_argument("--title", type=str, default=None, help="自定义谱面标题")
     args = parser.parse_args()
 
@@ -551,9 +463,13 @@ def main() -> None:
     )
     print("\n================ 出谱摘要 ================")
     print(f"曲名       : {summary['title']}")
-    print(f"扒谱模式   : {'原版吉他声部' if summary['mode'] == 'ORIGINAL' else '弹唱和弦 + 主旋律 (' + summary['tab_source'] + ')'}")
+    print(
+        f"扒谱模式   : {'原版吉他声部' if summary['mode'] == 'ORIGINAL' else '弹唱和弦 + 主旋律 (' + summary['tab_source'] + ')'}"
+    )
     print(f"原曲调性   : {summary['original_key']}  |  BPM: {summary['bpm']}")
-    print(f"变调夹建议 : {'Capo ' + str(summary['capo']) + ' 品' if summary['capo'] > 0 else '免变调夹'} (按 {summary['shape_key']} 调指法)")
+    print(
+        f"变调夹建议 : {'Capo ' + str(summary['capo']) + ' 品' if summary['capo'] > 0 else '免变调夹'} (按 {summary['shape_key']} 调指法)"
+    )
     print(f"总小节数   : {summary['num_bars']} 小节  |  音符数: {summary['note_count']}")
     print(f"和弦总览谱 : {summary['files']['chord_sheet']}")
     print(f"网页看谱   : {summary['files']['viewer_html']}")
