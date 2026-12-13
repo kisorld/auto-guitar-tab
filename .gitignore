@@ -1,0 +1,32 @@
+# Python 虚拟环境与字节码缓存
+.venv-amt/
+.venv-sep/
+.venv/
+venv/
+ENV/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# 本地自动生成的二进制依赖 (由 setup.ps1 自动配置，如 100MB+ 的 ffmpeg.exe)
+bin/
+
+# 运行时音源分离缓存与用户扒谱任务输出 (避免泄露本地测试音频与大文件)
+cache/
+jobs/
+
+# 本地自动生成的合成测试音频 (可由 python tests/generate_test_songs.py 重新生成)
+tests/songs/*.wav
+
+# 未使用的旧版冗余音源备份文件
+web/soundfonts/seagull_*
+
+# 编辑器与系统临时文件
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.log
+.env
+.env.*

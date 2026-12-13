@@ -1,0 +1,59 @@
+# 吉他扒谱工具配置文件 (针对无独显 / 纯 CPU 优化 + 流行弹唱真谱调优)
+
+cpu:
+  torch_threads: 8          # i5-13500H 推荐 8 线程，兼顾大核吞吐与系统流畅度
+  demucs_model: "htdemucs_6s"
+  demucs_overlap: 0.1       # 降低分段重叠率以减少约 15% CPU 计算量
+  demucs_shifts: 1          # 保持为 1，避免翻倍耗时
+  demucs_segment: 7         # 分段长度（秒），控制 16GB 内存占用
+  analysis_sr: 22050        # 后续识别统一降采样率，加速特征计算
+
+preview:
+  default_seconds: 60.0     # 快速预览模式默认截取前 60 秒（覆盖前奏+第一段主歌）
+
+selection:
+  # 默认模式: "auto" (有人声或乐队混音出弹唱+主旋律谱；纯吉他独奏出原版复音谱)
+  # 可选: "lead" (强制主旋律+和弦弹唱谱) | "guitar" (强制原版吉他轨复音扒谱)
+  default_mode: "auto"
+  solo_guitar_energy_ratio_min: 0.45  # auto 模式下判定为纯吉他独奏的最低能量占比
+  solo_guitar_max_vocal_ratio: 0.08   # auto 模式下判定为纯吉他独奏时人声最高占比
+  vocals_active_ratio_min: 0.08       # 存在有效人声的最低能量占比
+
+transcription:
+  # Basic Pitch (用于乐器前奏/间奏及纯吉他独奏)
+  onset_threshold: 0.52
+  frame_threshold: 0.32
+  min_note_length_ms: 100
+  min_frequency_hz: 75.0
+  max_frequency_hz: 1350.0
+  merge_gap_ms: 70.0
+  min_velocity: 0.20
+  max_polyphony_original: 4
+  # pYIN 单音基频追踪 (专用于人声主旋律，避免复音模型把人声切碎)
+  vocal_fmin_hz: 80.0
+  vocal_fmax_hz: 980.0
+  vocal_voiced_prob_min: 0.45
+  vocal_min_note_ms: 110
+
+harmony:
+  bass_root_boost: 0.38           # 利用独立 bass 轨增强和弦根音判定准确度
+  bar_start_change_penalty: 0.62  # 小节第一拍允许自然换和弦（兼顾无贝斯的纯钢琴主歌段）
+  half_bar_change_penalty: 1.15   # 4/4 拍第 3 拍允许半小节换和弦（如卡农走向 G - D | Em - Bm）
+  weak_beat_change_penalty: 3.60  # 弱拍（第 2、4 拍）强力抑制杂音引起的和弦乱跳
+  no_chord_threshold: 0.025       # 仅在真正静音段标无和弦，避免轻柔钢琴段漏标和弦
+
+guitar:
+  tuning_midi: [40, 45, 50, 55, 59, 64]  # 6弦->1弦: E2, A2, D3, G3, B3, E4
+  max_fret: 12
+  comfortable_max_midi: 72               # C5 (1弦8品，弹唱/单音旋律保持在中低把位更好按)
+  max_capo: 7
+  max_hand_span: 4                       # 单次按弦品格最大跨度（不含空弦）
+  max_candidates_per_group: 50
+  lead_subdivision: 2                    # 弹唱/主旋律模式采用 8 分音符基础网格（谱面更干净）
+  original_subdivision: 4                # 原版吉他独奏采用 16 分音符网格
+  legato_max_gap_beats: 1.0              # 自动延音填补小于 1 拍的断音空隙，消除满屏碎休止符
+  weights:
+    span: 1.0
+    fret_height: 0.35
+    position_shift: 1.6
+    open_string_bonus: 0.55

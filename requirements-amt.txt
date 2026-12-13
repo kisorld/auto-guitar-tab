@@ -1,0 +1,13 @@
+# S3~S8 转录、和弦识别、吉他指法编排与 Web 服务环境依赖 (.venv-amt)
+onnxruntime
+basic-pitch
+librosa
+soundfile
+numpy
+scipy
+pyyaml
+fastapi
+uvicorn
+python-multipart
+imageio-ffmpeg
+pytest

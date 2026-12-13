@@ -1,0 +1,552 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>吉他自动扒谱工具 v2 (弹唱和弦 + 主旋律 + CPU 优化)</title>
+  <script src="/vendor/acoustic_master.js"></script>
+  <script src="/vendor/alphatab/alphaTab.min.js"></script>
+  <style>
+    :root {
+      --bg: #f1f5f9;
+      --card: #ffffff;
+      --primary: #2563eb;
+      --primary-hover: #1d4ed8;
+      --text: #0f172a;
+      --muted: #64748b;
+      --border: #e2e8f0;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: "Microsoft YaHei", -apple-system, BlinkMacSystemFont, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+    }
+    header {
+      background: #0f172a;
+      color: #fff;
+      padding: 18px 28px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+    header h1 { margin: 0; font-size: 20px; font-weight: 700; }
+    header .sub { font-size: 13px; color: #94a3b8; margin-top: 4px; }
+    .container { max-width: 1180px; margin: 24px auto; padding: 0 16px; }
+    .card {
+      background: var(--card);
+      border-radius: 12px;
+      border: 1px solid var(--border);
+      padding: 20px 24px;
+      margin-bottom: 20px;
+      box-shadow: 0 2px 10px rgba(15, 23, 42, 0.04);
+    }
+    .upload-zone {
+      border: 2px dashed #94a3b8;
+      border-radius: 10px;
+      padding: 26px;
+      text-align: center;
+      cursor: pointer;
+      transition: all 0.2s;
+      background: #f8fafc;
+    }
+    .upload-zone:hover, .upload-zone.dragover {
+      border-color: var(--primary);
+      background: #eff6ff;
+    }
+    .options-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 16px;
+      align-items: center;
+      justify-content: space-between;
+      margin-top: 16px;
+    }
+    .left-opts { display: flex; gap: 16px; flex-wrap: wrap; align-items: center; font-size: 14px; color: #334155; }
+    .left-opts label { display: flex; align-items: center; gap: 6px; cursor: pointer; }
+    details.adv { margin-top: 12px; font-size: 13px; color: var(--muted); }
+    details.adv summary { cursor: pointer; user-select: none; }
+    .warn-tip { color: #b45309; background: #fef3c7; padding: 6px 10px; border-radius: 6px; margin-top: 8px; display: inline-block; }
+    button, select, a.btn {
+      padding: 9px 15px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: #fff;
+      color: var(--text);
+      font-size: 14px;
+      cursor: pointer;
+      text-decoration: none;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    button.primary {
+      background: var(--primary);
+      color: #fff;
+      border-color: var(--primary);
+      font-weight: 600;
+    }
+    button.primary:hover:not(:disabled) { background: var(--primary-hover); }
+    button:disabled { opacity: 0.55; cursor: not-allowed; }
+    .progress-box { display: none; margin-top: 18px; }
+    .progress-bar-bg { width: 100%; height: 10px; background: #e2e8f0; border-radius: 999px; overflow: hidden; }
+    .progress-bar-fill { height: 100%; width: 0%; background: linear-gradient(90deg, #3b82f6, #2563eb); transition: width 0.3s ease; }
+    .progress-text { font-size: 13px; color: var(--muted); margin-top: 8px; }
+    .badges { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 14px; }
+    .badge {
+      background: #eff6ff;
+      color: #1e40af;
+      border: 1px solid #bfdbfe;
+      padding: 5px 12px;
+      border-radius: 999px;
+      font-size: 13px;
+      font-weight: 600;
+    }
+    .chord-overview {
+      background: #f8fafc;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px 16px;
+      margin-bottom: 16px;
+    }
+    .chord-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(130px, 1fr));
+      gap: 8px;
+      margin-top: 10px;
+      max-height: 220px;
+      overflow-y: auto;
+    }
+    .chord-cell {
+      background: #fff;
+      border: 1px solid #e2e8f0;
+      border-radius: 6px;
+      padding: 6px 10px;
+      font-size: 13px;
+    }
+    .chord-cell.sec-chorus {
+      background: #eff6ff;
+      border-color: #bfdbfe;
+    }
+    .chord-cell .bn { color: #64748b; font-size: 11px; margin-right: 5px; }
+    .chord-cell .cn { color: #1d4ed8; font-weight: 700; }
+    .sec-tag {
+      font-size: 10px;
+      background: #dbeafe;
+      color: #1e40af;
+      border-radius: 4px;
+      padding: 1px 5px;
+      margin-right: 4px;
+      font-weight: 600;
+    }
+    .practice-tips {
+      margin-top: 8px;
+      padding: 8px 12px;
+      background: #fff;
+      border: 1px solid #e2e8f0;
+      border-radius: 8px;
+      font-size: 13px;
+      color: #334155;
+      line-height: 1.65;
+    }
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      padding-bottom: 14px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 14px;
+    }
+    .toolbar-group { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    #resultCard { display: none; }
+    #alphaTab { min-height: 420px; }
+    .at-cursor-bar { background: rgba(255, 242, 0, 0.25); }
+    .at-cursor-beat { background: rgba(37, 99, 235, 0.8); width: 3px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>吉他自动扒谱工具 v2</h1>
+      <div class="sub">Demucs 6轨分离 + Bass根音小节和弦识别 + pYIN人声主旋律提取 + C/G调变调夹指法编排</div>
+    </div>
+  </header>
+
+  <div class="container">
+    <div class="card">
+      <div class="upload-zone" id="dropZone">
+        <input type="file" id="fileInput" accept="audio/*" style="display:none" />
+        <div style="font-size:16px;font-weight:600;" id="fileLabel">点击选择或拖拽音乐文件到这里 (mp3 / wav / flac / m4a)</div>
+        <div style="font-size:13px;color:var(--muted);margin-top:6px;">整首歌首次在纯 CPU 上分离音轨约需 2~3 分钟；第二次处理命中缓存仅需十余秒</div>
+      </div>
+
+      <div class="options-row">
+        <div class="left-opts">
+          <label>
+            出谱类型：
+            <select id="modeSel">
+              <option value="lead" selected>日常吉他弹唱谱（前奏旋律 + 主歌分解 + 副歌民谣扫弦，推荐练习）</option>
+              <option value="auto">智能自动判断（有词歌曲出弹唱谱 / 纯吉他曲出独奏谱）</option>
+              <option value="guitar">原版吉他声部扒谱（仅适合纯木吉他指弹/独奏原曲）</option>
+            </select>
+          </label>
+          <label title="先截取前 60 秒（含前奏+主歌）快速验证效果，约 35~50 秒即可出谱">
+            <input type="checkbox" id="previewChk" />
+            快速预览前 60 秒
+          </label>
+        </div>
+        <button class="primary" id="startBtn" disabled>开始生成吉他谱</button>
+      </div>
+
+      <details class="adv">
+        <summary>高级选项（一般无需修改）</summary>
+        <div style="margin-top:8px;">
+          <label style="cursor:pointer;">
+            <input type="checkbox" id="skipSepChk" />
+            跳过 Demucs 音源分离（纯单把吉他清录干声专用）
+          </label>
+          <br />
+          <span class="warn-tip">注意：上传流行歌、有人声或鼓点的完整歌曲时，千万不要勾选此项！否则所有乐器会混在一起导致谱面混乱。</span>
+        </div>
+      </details>
+
+      <div class="progress-box" id="progressBox">
+        <div class="progress-bar-bg"><div class="progress-bar-fill" id="progressFill"></div></div>
+        <div class="progress-text" id="progressText">准备中...</div>
+      </div>
+    </div>
+
+    <div class="card" id="resultCard">
+      <div class="badges" id="metaBadges"></div>
+
+      <div class="chord-overview">
+        <div style="font-weight:700;font-size:14px;" id="chordTitle">弹唱练习指南 &amp; 小节和弦走向总览</div>
+        <div class="practice-tips" id="practiceTips" style="display:none;"></div>
+        <div class="chord-grid" id="chordGrid"></div>
+      </div>
+
+      <div class="toolbar">
+        <div class="toolbar-group">
+          <button class="primary" id="playBtn" disabled>加载吉他音源中...</button>
+          <button id="stopBtn">停止</button>
+          <span id="sfDiag" style="font-size:12px;color:#64748b;"></span>
+          <select id="sfSel" title="切换高保真原声木吉他实录音源">
+            <option value="/soundfonts/studio_acoustic_steel_hd.sf2" selected>音源：民谣木吉他 (Seagull S6 钢弦实录 HD)</option>
+            <option value="/soundfonts/studio_classical_nylon_hd.sf2">音源：古典木吉他 (西班牙尼龙弦 · 电容麦 HD)</option>
+          </select>
+          <select id="trackSel" title="切换音轨：指弹合奏 / 弹唱伴奏 / 纯单音"></select>
+          <select id="staveSel" title="切换谱面样式">
+            <option value="tab" selected>纯吉他六线谱 (带节拍连线)</option>
+            <option value="scoretab">五线谱 + 六线谱 (均带节拍连线)</option>
+          </select>
+          <select id="speedSel">
+            <option value="0.5">0.5x 慢速拆解</option>
+            <option value="0.75">0.75x 慢速练习</option>
+            <option value="0.85">0.85x 舒适跟唱</option>
+            <option value="0.9">0.9x 微慢跟练</option>
+            <option value="1" selected>1.0x 原曲速度</option>
+            <option value="1.15">1.15x 稍快</option>
+          </select>
+        </div>
+        <div class="toolbar-group">
+          <a class="btn" id="dlChords" target="_blank">下载和弦弹唱谱 (.txt)</a>
+          <a class="btn" id="dlHtml" target="_blank">下载独立看谱网页 (.html)</a>
+          <a class="btn" id="dlAtex" target="_blank">下载 alphaTex (.atex)</a>
+        </div>
+      </div>
+      <div id="alphaTab"></div>
+    </div>
+  </div>
+
+  <script>
+    const dropZone = document.getElementById('dropZone');
+    const fileInput = document.getElementById('fileInput');
+    const fileLabel = document.getElementById('fileLabel');
+    const startBtn = document.getElementById('startBtn');
+    const progressBox = document.getElementById('progressBox');
+    const progressFill = document.getElementById('progressFill');
+    const progressText = document.getElementById('progressText');
+    const resultCard = document.getElementById('resultCard');
+    const metaBadges = document.getElementById('metaBadges');
+    const playBtn = document.getElementById('playBtn');
+
+    let selectedFile = null;
+    let api = null;
+    let pollTimer = null;
+    const sfBytesCache = new Map();
+
+    async function fetchSoundFontBytes(url) {
+      if (sfBytesCache.has(url)) return sfBytesCache.get(url);
+      const p = fetch(url).then(r => {
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        return r.arrayBuffer();
+      }).then(buf => new Uint8Array(buf));
+      sfBytesCache.set(url, p);
+      try {
+        const bytes = await p;
+        sfBytesCache.set(url, bytes);
+        return bytes;
+      } catch (err) {
+        sfBytesCache.delete(url);
+        throw err;
+      }
+    }
+
+    // 页面空闲时提前后台静默预取默认木吉他音源到内存，出谱完成即刻零等待就绪
+    setTimeout(() => {
+      const sfSel = document.getElementById('sfSel');
+      if (sfSel) fetchSoundFontBytes(new URL(sfSel.value, window.location.href).href).catch(() => {});
+    }, 80);
+
+    dropZone.onclick = () => fileInput.click();
+    dropZone.ondragover = (e) => { e.preventDefault(); dropZone.classList.add('dragover'); };
+    dropZone.ondragleave = () => dropZone.classList.remove('dragover');
+    dropZone.ondrop = (e) => {
+      e.preventDefault();
+      dropZone.classList.remove('dragover');
+      if (e.dataTransfer.files.length) selectFile(e.dataTransfer.files[0]);
+    };
+    fileInput.onchange = () => {
+      if (fileInput.files.length) selectFile(fileInput.files[0]);
+    };
+
+    function selectFile(f) {
+      selectedFile = f;
+      fileLabel.textContent = `已选择: ${f.name} (${(f.size / 1024 / 1024).toFixed(2)} MB)`;
+      startBtn.disabled = false;
+    }
+
+    function ensureAlphaTab() {
+      if (api) return api;
+      const fullScriptUrl = new URL('/vendor/alphatab/alphaTab.min.js', window.location.href).href;
+      const fullFontUrl = new URL('/vendor/alphatab/font/', window.location.href).href;
+      const sfSel = document.getElementById('sfSel');
+      api = new alphaTab.AlphaTabApi(document.getElementById('alphaTab'), {
+        core: {
+          scriptFile: fullScriptUrl,
+          fontDirectory: fullFontUrl,
+          useWorkers: true
+        },
+        display: {
+          staveProfile: 'Tab'
+        },
+        notation: {
+          rhythmMode: 'ShowWithBars',
+          rhythmHeight: 22,
+          elements: {
+            effectLetRing: false,
+            effectDynamics: false
+          }
+        },
+        player: {
+          enablePlayer: true,
+          enableCursor: true,
+          enableUserInteraction: true
+        }
+      });
+      const trackSel = document.getElementById('trackSel');
+      function syncActiveTrackPlayback() {
+        if (!api || !api.score || !api.score.tracks || !api.score.tracks.length) return;
+        const idx = Math.max(0, Math.min(api.score.tracks.length - 1, parseInt(trackSel.value || '0', 10) || 0));
+        api.score.tracks.forEach((tr, i) => {
+          const active = (i === idx);
+          api.changeTrackMute([tr], !active);
+          api.changeTrackSolo([tr], active);
+        });
+      }
+      async function applySelectedSoundFont() {
+        const targetUrl = new URL(sfSel.value, window.location.href).href;
+        playBtn.disabled = true;
+        playBtn.textContent = '加载木吉他音源...';
+        try {
+          const bytes = await fetchSoundFontBytes(targetUrl);
+          api.loadSoundFont(bytes, false);
+        } catch (err) {
+          playBtn.textContent = '音源加载失败';
+        }
+      }
+      api.scoreLoaded.on((score) => {
+        trackSel.innerHTML = score.tracks.map((t, i) => `<option value="${i}">${t.name}</option>`).join('');
+        trackSel.value = '0';
+        // 注意：alphaTab 默认已渲染 tracks[0]，切勿在 scoreLoaded 内重复调用 renderTracks 导致双倍排版卡顿
+        syncActiveTrackPlayback();
+      });
+      trackSel.onchange = (e) => {
+        const idx = parseInt(e.target.value, 10);
+        if (api.score && api.score.tracks[idx]) {
+          api.renderTracks([api.score.tracks[idx]]);
+          syncActiveTrackPlayback();
+        }
+      };
+      sfSel.onchange = () => {
+        if (api.playerState === 1) api.pause();
+        applySelectedSoundFont();
+      };
+      applySelectedSoundFont();
+      document.getElementById('staveSel').onchange = (e) => {
+        // StaveProfile: Tab=3, ScoreTab=1; TabRhythmMode: ShowWithBars=2
+        api.settings.display.staveProfile = e.target.value === 'tab' ? 3 : 1;
+        api.settings.notation.rhythmMode = 2;
+        api.updateSettings();
+        api.render();
+      };
+      const sfDiag = document.getElementById('sfDiag');
+      const diagLog = [];
+      const t0 = performance.now();
+      function pushDiag(tag) {
+        const ms = Math.round(performance.now() - t0);
+        diagLog.push(`${tag}@${ms}ms`);
+        if (sfDiag) sfDiag.textContent = diagLog.join(' | ');
+      }
+      pushDiag('init');
+      api.soundFontLoad.on((e) => {
+        if (e && e.total > 0) {
+          const pct = Math.round((e.loaded / e.total) * 100);
+          playBtn.textContent = `下载音源 ${pct}%...`;
+        }
+      });
+      api.soundFontLoaded.on(() => {
+        pushDiag('sfLoaded');
+        if (playBtn.disabled) playBtn.textContent = '合成乐谱音频中...';
+      });
+      api.midiLoaded.on(() => {
+        pushDiag('midiLoaded');
+        syncActiveTrackPlayback();
+      });
+      api.error.on((err) => {
+        pushDiag('ERR:' + (err && err.message ? err.message : String(err)));
+        playBtn.textContent = '音源错误';
+      });
+      api.playerReady.on(() => {
+        pushDiag('playerReady');
+        syncActiveTrackPlayback();
+        playBtn.disabled = false;
+        playBtn.textContent = '播放 / 暂停';
+      });
+      playBtn.onclick = () => api.playPause();
+      document.getElementById('stopBtn').onclick = () => api.stop();
+      document.getElementById('speedSel').onchange = (e) => {
+        api.playbackSpeed = parseFloat(e.target.value);
+      };
+      return api;
+    }
+
+    startBtn.onclick = async () => {
+      if (!selectedFile) return;
+      startBtn.disabled = true;
+      progressBox.style.display = 'block';
+      progressFill.style.width = '3%';
+      progressText.textContent = '正在上传音频...';
+
+      const form = new FormData();
+      form.append('file', selectedFile);
+      form.append('preview', document.getElementById('previewChk').checked);
+      form.append('prefer_mode', document.getElementById('modeSel').value);
+      form.append('skip_separation', document.getElementById('skipSepChk').checked);
+
+      try {
+        const res = await fetch('/api/jobs', { method: 'POST', body: form });
+        if (!res.ok) throw new Error(await res.text());
+        const { job_id } = await res.json();
+        pollJob(job_id);
+      } catch (err) {
+        progressText.textContent = '提交失败: ' + err.message;
+        startBtn.disabled = false;
+      }
+    };
+
+    function pollJob(jobId) {
+      if (pollTimer) clearInterval(pollTimer);
+      pollTimer = setInterval(async () => {
+        try {
+          const res = await fetch(`/api/jobs/${jobId}`);
+          const data = await res.json();
+          progressFill.style.width = `${data.progress || 0}%`;
+          progressText.textContent = `[${data.progress || 0}%] ${data.message || ''}`;
+
+          if (data.status === 'done') {
+            clearInterval(pollTimer);
+            startBtn.disabled = false;
+            renderResult(jobId, data.summary, data.alphatex);
+          } else if (data.status === 'error') {
+            clearInterval(pollTimer);
+            startBtn.disabled = false;
+          }
+        } catch (e) {
+          console.error(e);
+        }
+      }, 1200);
+    }
+
+    function renderResult(jobId, s, tex) {
+      resultCard.style.display = 'block';
+      const modeLabel = s.mode === 'ORIGINAL' ? '原版吉他声部' : '日常吉他弹唱谱 (主歌分解 + 副歌扫弦)';
+      const capoLabel = s.capo > 0 ? `变调夹 Capo ${s.capo} 品 (按 ${s.shape_key} 调指法)` : `免变调夹 (按 ${s.shape_key} 调指法)`;
+      const items = [
+        modeLabel,
+        `原调: ${s.original_key}`,
+        capoLabel,
+        `BPM: ${s.bpm} (${s.time_signature[0]}/${s.time_signature[1]})`,
+        `小节数: ${s.num_bars}`,
+        `耗时: ${s.elapsed_sec}s${s.cache_hit ? ' (命中缓存)' : ''}`
+      ];
+      metaBadges.innerHTML = items.map(t => `<span class="badge">${t}</span>`).join('');
+
+      document.getElementById('chordTitle').textContent =
+        `弹唱练习指南 & 小节和弦走向（${capoLabel}，左手按稳开放和弦即可边弹边唱）`;
+      const tipsEl = document.getElementById('practiceTips');
+      const diags = s.chord_diagrams || [];
+      const guide = s.practice_guide || {};
+      const tipParts = [];
+      if (diags.length) {
+        tipParts.push(
+          `<div><b>左手常用和弦 (6→1弦)：</b>` +
+          diags.map(d => `<code style="background:#f1f5f9;padding:1px 6px;border-radius:4px;margin-right:6px;">${d.name}: ${d.grip_text}</code>`).join('') +
+          `</div>`
+        );
+      }
+      if (guide.verse_pattern) {
+        tipParts.push(`<div><b>右手弹唱节奏型：</b>${guide.verse_pattern} &nbsp;|&nbsp; ${guide.chorus_pattern || ''}</div>`);
+      }
+      if (tipParts.length) {
+        tipsEl.innerHTML = tipParts.join('');
+        tipsEl.style.display = 'block';
+      } else {
+        tipsEl.style.display = 'none';
+      }
+
+      const bars = s.bar_chords || [];
+      document.getElementById('chordGrid').innerHTML = bars.map(b => {
+        const badge = b.section_start && b.section_cn ? `<span class="sec-tag">${b.section_cn}</span>` : '';
+        const cls = b.section === 'CHORUS' ? 'chord-cell sec-chorus' : 'chord-cell';
+        return `<div class="${cls}"><span class="bn">#${b.bar}</span>${badge}<span class="cn">${b.display}</span></div>`;
+      }).join('');
+
+      document.getElementById('dlChords').href = `/api/jobs/${jobId}/download/chords`;
+      document.getElementById('dlHtml').href = `/api/jobs/${jobId}/download/html`;
+      document.getElementById('dlAtex').href = `/api/jobs/${jobId}/download/atex`;
+
+      const tabApi = ensureAlphaTab();
+      tabApi.tex(tex);
+    }
+
+    // 支持 URL ?job=<id> 直接加载历史任务用于实时诊断或分享
+    (async function autoLoadFromQuery() {
+      const params = new URLSearchParams(window.location.search);
+      const qJob = params.get('job');
+      if (qJob) {
+        const res = await fetch(`/api/jobs/${encodeURIComponent(qJob)}`);
+        if (res.ok) {
+          const data = await res.json();
+          if (data.status === 'done') renderResult(qJob, data.summary, data.alphatex);
+        }
+      }
+    })();
+  </script>
+</body>
+</html>
