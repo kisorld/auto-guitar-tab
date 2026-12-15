@@ -18,22 +18,21 @@ from scipy import signal as sp_signal
 from utils_io import read_wav_safe, save_json
 
 
-def _estimate_bar_phase_by_harmony_and_bass(
+def _compute_beat_salience_features(
     y: np.ndarray,
     sr: int,
     beat_frames: np.ndarray,
     onset_env: np.ndarray,
-    beats_per_bar: int = 4,
-) -> int:
-    """结合和声变化率(Chroma Flux)与低频底鼓/贝斯起音挑选真正的每小节第一拍（避免把2、4拍军鼓当强拍）。"""
-    if len(beat_frames) < beats_per_bar:
-        return 0
-
-    hop = 512
-    # 1. 每个节拍点处的和声变化幅度（和弦绝大多数在小节第1拍切换）
-    chroma = librosa.feature.chroma_cqt(y=y, sr=sr, hop_length=hop)
+    hop: int = 512,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """提取每一拍的和声变化通量(Chroma Flux)、低频底鼓/贝斯冲击与全频起音特征。"""
     n_b = len(beat_frames)
-    b_frames_clamped = np.clip(beat_frames, 0, chroma.shape[1] - 1)
+    if n_b == 0:
+        z = np.zeros(0, dtype=float)
+        return z, z, z
+
+    chroma = librosa.feature.chroma_cqt(y=y, sr=sr, hop_length=hop)
+    b_frames_clamped = np.clip(beat_frames, 0, max(0, chroma.shape[1] - 1))
 
     beat_chroma = np.zeros((12, n_b), dtype=float)
     for i in range(n_b):
@@ -48,31 +47,172 @@ def _estimate_bar_phase_by_harmony_and_bass(
     for i in range(1, n_b):
         chroma_flux[i] = 1.0 - float(np.dot(beat_chroma[:, i], beat_chroma[:, i - 1]))
 
-    # 2. 低频 (<180Hz) 能量起音（底鼓与贝斯根音通常落在第1拍，军鼓在高频落在2/4拍）
-    sos = sp_signal.butter(4, 180.0 / (sr * 0.5), btype="low", output="sos")
+    sos = sp_signal.butter(4, min(0.95, 180.0 / (sr * 0.5)), btype="low", output="sos")
     y_low = sp_signal.sosfilt(sos, y).astype(np.float32)
     low_onset = librosa.onset.onset_strength(y=y_low, sr=sr, hop_length=hop)
-    b_low = low_onset[np.clip(beat_frames, 0, len(low_onset) - 1)]
+    b_low = low_onset[np.clip(beat_frames, 0, max(0, len(low_onset) - 1))]
     b_low = b_low / (np.max(b_low) + 1e-8)
 
-    b_full = onset_env[np.clip(beat_frames, 0, len(onset_env) - 1)]
+    b_full = onset_env[np.clip(beat_frames, 0, max(0, len(onset_env) - 1))]
     b_full = b_full / (np.max(b_full) + 1e-8)
+    return chroma_flux, b_low, b_full
 
+
+def _estimate_bar_phase_by_harmony_and_bass(
+    y: np.ndarray,
+    sr: int,
+    beat_frames: np.ndarray,
+    onset_env: np.ndarray,
+    beats_per_bar: int = 4,
+) -> int:
+    """结合和声变化率(Chroma Flux)与低频底鼓/贝斯起音挑选真正的每小节第一拍（避免把2、4拍军鼓当强拍）。"""
+    if len(beat_frames) < beats_per_bar:
+        return 0
+
+    chroma_flux, b_low, b_full = _compute_beat_salience_features(y, sr, beat_frames, onset_env)
+    n_b = len(beat_frames)
     best_phase = 0
     best_score = -1e9
     for p in range(min(beats_per_bar, n_b)):
-        # 小节第一拍 + 半小节第3拍的和声变化通常显著高于第2、4拍
         flux_p1 = float(np.mean(chroma_flux[p::beats_per_bar]))
-        flux_odd = (
-            float(np.mean(chroma_flux[(p + 1) % beats_per_bar :: 2])) if n_b > 2 else 0.0
-        )
+        if beats_per_bar == 4:
+            flux_weak = float(np.mean(chroma_flux[(p + 1) % 4 :: 2])) if n_b > 2 else 0.0
+        else:
+            weak_mask = np.ones(n_b, dtype=bool)
+            weak_mask[p::beats_per_bar] = False
+            flux_weak = float(np.mean(chroma_flux[weak_mask])) if np.any(weak_mask) else 0.0
         low_p1 = float(np.mean(b_low[p::beats_per_bar]))
         full_p1 = float(np.mean(b_full[p::beats_per_bar]))
-        score = 2.2 * (flux_p1 - 0.5 * flux_odd) + 1.2 * low_p1 + 0.3 * full_p1
+        score = 2.2 * (flux_p1 - 0.5 * flux_weak) + 1.2 * low_p1 + 0.3 * full_p1
         if score > best_score:
             best_score = score
             best_phase = p
     return best_phase
+
+
+def _detect_meter_and_dynamic_downbeats(
+    y: np.ndarray,
+    sr: int,
+    beat_frames: np.ndarray,
+    onset_env: np.ndarray,
+) -> tuple[int, list[int], bool]:
+    """联合识别 3/4 与 4/4 拍号、三连音律动感，并用动态规划追踪允许稀疏 2/4 过渡小节的真实强拍序列。"""
+    n_b = len(beat_frames)
+    if n_b < 6:
+        return 4, list(range(0, n_b, 4)), False
+
+    hop = 512
+    chroma_flux, b_low, b_full = _compute_beat_salience_features(y, sr, beat_frames, onset_env, hop=hop)
+
+    # 1) 对比 4/4 与 3/4 周期强拍对比度（流行歌默认给 4/4 稳健先验，仅当 3 拍周期和声/低音显著占优时判 3/4）
+    def best_periodic_contrast(m: int) -> tuple[float, int]:
+        best_s = -1e9
+        best_p = 0
+        for p in range(min(m, n_b)):
+            strong_idx = np.arange(p, n_b, m)
+            weak_mask = np.ones(n_b, dtype=bool)
+            weak_mask[strong_idx] = False
+            if m == 4 and (p + 2) < n_b:
+                # 4/4 拍第 3 拍是次强拍，不计入纯弱拍惩罚
+                weak_mask[(p + 2) :: 4] = False
+            s_val = 2.2 * float(np.mean(chroma_flux[strong_idx])) + 1.15 * float(np.mean(b_low[strong_idx])) + 0.25 * float(np.mean(b_full[strong_idx]))
+            w_val = (2.2 * float(np.mean(chroma_flux[weak_mask])) + 0.8 * float(np.mean(b_low[weak_mask]))) if np.any(weak_mask) else 0.0
+            contrast = s_val - 0.65 * w_val
+            if contrast > best_s:
+                best_s = contrast
+                best_p = p
+        return best_s, best_p
+
+    score_4, phase_4 = best_periodic_contrast(4)
+    score_3, phase_3 = best_periodic_contrast(3)
+    if n_b >= 15 and score_3 > score_4 + 0.16:
+        beats_per_bar = 3
+        init_phase = phase_3
+    else:
+        beats_per_bar = 4
+        init_phase = phase_4
+
+    # 2) 检测亚拍三连音脉冲（如 6/8 慢摇或三连音分解伴奏）
+    triplet_hits = []
+    duple_hits = []
+    max_env_idx = len(onset_env) - 1
+    for i in range(n_b - 1):
+        f0, f1 = float(beat_frames[i]), float(beat_frames[i + 1])
+        span = f1 - f0
+        if span >= 9.0:
+            t1 = onset_env[min(max_env_idx, int(round(f0 + span / 3.0)))]
+            t2 = onset_env[min(max_env_idx, int(round(f0 + 2.0 * span / 3.0)))]
+            d1 = onset_env[min(max_env_idx, int(round(f0 + 0.5 * span)))]
+            triplet_hits.append(0.5 * (t1 + t2))
+            duple_hits.append(float(d1))
+    triplet_feel = bool(
+        len(triplet_hits) >= 8
+        and float(np.mean(triplet_hits)) > float(np.mean(duple_hits)) * 1.24 + 1e-5
+    )
+
+    # 3) 动态规划小节线重锚定：在 4/4 拍歌曲中允许稀疏插入 2/4 呼吸扩展小节（解决《耿》《开始懂了》式的半小节错位）
+    if beats_per_bar != 4 or n_b < 20:
+        return beats_per_bar, list(range(init_phase, n_b, beats_per_bar)), triplet_feel
+
+    sal = 2.3 * chroma_flux + 1.05 * b_low + 0.25 * b_full
+    sal_med = float(np.median(sal))
+    sal_iqr = max(0.08, float(np.percentile(sal, 85) - np.percentile(sal, 25)))
+    norm_sal = (sal - sal_med) / sal_iqr
+
+    # 状态 (beat_idx, last_was_2_4)：防止连续切出多个碎 2/4 小节，仅在后续长段落真正发生 2 拍相位切换时触发
+    insert_2_4_penalty = 2.35
+    dp = np.full((n_b, 2), -1e9, dtype=float)
+    prev_idx = np.full((n_b, 2), -1, dtype=int)
+    prev_flag = np.zeros((n_b, 2), dtype=int)
+
+    for start_b in range(min(4, n_b)):
+        # 轻微偏好与全局初测相位一致的起始拍
+        start_bonus = 0.25 if start_b == init_phase else 0.0
+        dp[start_b, 0] = norm_sal[start_b] + start_bonus
+
+    for i in range(n_b):
+        for flag in (0, 1):
+            cur_v = dp[i, flag]
+            if cur_v <= -1e8:
+                continue
+            j4 = i + 4
+            if j4 < n_b:
+                cand4 = cur_v + norm_sal[j4]
+                if cand4 > dp[j4, 0]:
+                    dp[j4, 0] = cand4
+                    prev_idx[j4, 0] = i
+                    prev_flag[j4, 0] = flag
+            # 仅允许在上一个是正常 4/4 小节且不在前 3 小节/最后 2 小节时插入单个 2/4 呼吸过渡小节
+            j2 = i + 2
+            if flag == 0 and 8 <= i <= n_b - 10 and j2 < n_b:
+                cand2 = cur_v + norm_sal[j2] - insert_2_4_penalty
+                if cand2 > dp[j2, 1]:
+                    dp[j2, 1] = cand2
+                    prev_idx[j2, 1] = i
+                    prev_flag[j2, 1] = 0
+
+    best_end = -1
+    best_end_flag = 0
+    best_end_val = -1e9
+    for end_b in range(max(0, n_b - 4), n_b):
+        for flag in (0, 1):
+            if dp[end_b, flag] > best_end_val:
+                best_end_val = dp[end_b, flag]
+                best_end = end_b
+                best_end_flag = flag
+
+    if best_end < 0:
+        return beats_per_bar, list(range(init_phase, n_b, beats_per_bar)), triplet_feel
+
+    bar_indices: list[int] = []
+    cur_i, cur_f = best_end, best_end_flag
+    while cur_i >= 0:
+        bar_indices.append(cur_i)
+        ni = int(prev_idx[cur_i, cur_f])
+        nf = int(prev_flag[cur_i, cur_f])
+        cur_i, cur_f = ni, nf
+    bar_indices.reverse()
+    return beats_per_bar, bar_indices, triplet_feel
 
 
 def _maybe_halve_double_tempo(
@@ -93,8 +233,20 @@ def _maybe_halve_double_tempo(
         return beat_frames
     bpm = 60.0 / float(np.median(valid))
 
-    # 典型误判区间：真实 54~78 BPM 的华语抒情慢歌常被节拍器按八分音符分解律动翻倍判成 108~156 BPM（如《开始懂了》58.8 -> 117.5 BPM）
-    if not (106.0 <= bpm <= 158.0):
+    # 1) 半速误判翻倍纠错：鼓点稀疏的中快歌偶发被判为 42~56 BPM 半速，若半拍中点存在持续强劲起音与和声变化则翻倍
+    if 42.0 <= bpm <= 56.0:
+        mid_frames = np.round(0.5 * (beat_frames[:-1] + beat_frames[1:])).astype(int)
+        b_on = onset_env[np.clip(beat_frames[:-1], 0, len(onset_env) - 1)]
+        m_on = onset_env[np.clip(mid_frames, 0, len(onset_env) - 1)]
+        if float(np.mean(m_on)) >= float(np.mean(b_on)) * 0.72:
+            doubled = np.empty(len(beat_frames) * 2 - 1, dtype=int)
+            doubled[0::2] = beat_frames
+            doubled[1::2] = mid_frames
+            print(f"[S2] 检测到半速特征 (初测 {bpm:.1f} BPM) -> 自动翻倍为 {bpm*2:.1f} BPM", flush=True)
+            return doubled
+
+    # 2) 双倍速折半纠错：放宽至 106~186 BPM，覆盖 80+ BPM 抒情歌按八分脉冲翻倍到 160~180 BPM 的情况
+    if not (106.0 <= bpm <= 186.0):
         return beat_frames
 
     # 计算相邻拍之间的和声变化率：真快歌（如 118 BPM 轻快流行）和声与低音律动切换频繁；
@@ -192,12 +344,31 @@ def _complete_beat_grid(
 
     full_beats = np.array(prepend + beats.tolist() + append, dtype=float)
 
-    if len(downbeats) >= 1:
+    if len(downbeats) >= 2:
+        # 保留上游动态追踪出的真实强拍位置（包括曲中 2/4 呼吸扩展小节产生的相位切换），仅向前/向后按 beats_per_bar 补齐首尾
+        matched_indices: list[int] = []
+        for db in downbeats:
+            idx = int(np.argmin(np.abs(full_beats - float(db))))
+            if not matched_indices or idx > matched_indices[-1]:
+                matched_indices.append(idx)
+        pre_bars: list[int] = []
+        cur_idx = matched_indices[0] - beats_per_bar
+        while cur_idx >= 0:
+            pre_bars.append(cur_idx)
+            cur_idx -= beats_per_bar
+        pre_bars.reverse()
+        post_bars: list[int] = []
+        cur_idx = matched_indices[-1] + beats_per_bar
+        while cur_idx < len(full_beats):
+            post_bars.append(cur_idx)
+            cur_idx += beats_per_bar
+        bar_indices = pre_bars + matched_indices + post_bars
+    elif len(downbeats) == 1:
         anchor_idx = int(np.argmin(np.abs(full_beats - float(downbeats[0]))))
+        first_bar_idx = anchor_idx % beats_per_bar
+        bar_indices = list(range(first_bar_idx, len(full_beats), beats_per_bar))
     else:
-        anchor_idx = 0
-    first_bar_idx = anchor_idx % beats_per_bar
-    bar_indices = list(range(first_bar_idx, len(full_beats), beats_per_bar))
+        bar_indices = list(range(0, len(full_beats), beats_per_bar))
     full_downbeats = full_beats[bar_indices]
 
     return (
@@ -307,8 +478,10 @@ def _beats_with_librosa(y: np.ndarray, sr: int) -> tuple[np.ndarray, np.ndarray]
 
     beat_frames = _maybe_halve_double_tempo(y, sr, beat_frames, onset_env)
     beats = librosa.frames_to_time(beat_frames, sr=sr, hop_length=hop)
-    best_phase = _estimate_bar_phase_by_harmony_and_bass(y, sr, beat_frames, onset_env, beats_per_bar=4)
-    downbeats = beats[best_phase::4]
+    beat_frames = _maybe_halve_double_tempo(y, sr, beat_frames, onset_env)
+    beats = librosa.frames_to_time(beat_frames, sr=sr, hop_length=hop)
+    _, bar_indices, _ = _detect_meter_and_dynamic_downbeats(y, sr, beat_frames, onset_env)
+    downbeats = beats[bar_indices]
     return beats, downbeats
 
 
@@ -317,6 +490,9 @@ def run_beat_analysis(input_wav: Path, out_json: Path, threads: int = 2) -> dict
     y, sr = read_wav_safe(input_wav, target_sr=22050, mono=True)
     duration_s = float(len(y)) / sr
 
+    hop = 512
+    onset_env: np.ndarray | None = None
+    triplet_feel = False
     backend = "beat_this"
     try:
         if find_spec("beat_this") is None:
@@ -326,20 +502,36 @@ def run_beat_analysis(input_wav: Path, out_json: Path, threads: int = 2) -> dict
         raw_beats, raw_downbeats = _beats_with_beat_this(y, sr)
         if len(raw_beats) < 2:
             raise ValueError("检测节拍过少")
-        hop = 512
         onset_env = librosa.onset.onset_strength(y=y, sr=sr, hop_length=hop)
         bf_bt = librosa.time_to_frames(raw_beats, sr=sr, hop_length=hop)
         bf_fixed = _maybe_halve_double_tempo(y, sr, bf_bt, onset_env)
         if len(bf_fixed) != len(bf_bt):
             raw_beats = librosa.frames_to_time(bf_fixed, sr=sr, hop_length=hop)
-            phase_bt = _estimate_bar_phase_by_harmony_and_bass(y, sr, bf_fixed, onset_env, beats_per_bar=4)
-            raw_downbeats = raw_beats[phase_bt::4]
+            _, bar_idx_bt, triplet_feel = _detect_meter_and_dynamic_downbeats(y, sr, bf_fixed, onset_env)
+            raw_downbeats = raw_beats[bar_idx_bt]
     except Exception as exc:
         backend = "librosa_enhanced"
         print(f"[S2] {exc}", flush=True)
-        raw_beats, raw_downbeats = _beats_with_librosa(y, sr)
+        regular = _regular_beat_grid(y, sr)
+        if regular is not None:
+            raw_beats, raw_downbeats = regular
+        else:
+            onset_env = librosa.onset.onset_strength(y=y, sr=sr, hop_length=hop)
+            tempo, beat_frames = librosa.beat.beat_track(onset_envelope=onset_env, sr=sr, hop_length=hop, start_bpm=96.0)
+            if len(beat_frames) < 4:
+                t_val = float(np.atleast_1d(tempo)[0]) if tempo is not None else 96.0
+                if t_val <= 0:
+                    t_val = 96.0
+                period = 60.0 / t_val
+                raw_beats = np.arange(0.0, len(y) / sr + period, period)
+                raw_downbeats = raw_beats[::4]
+            else:
+                beat_frames = _maybe_halve_double_tempo(y, sr, beat_frames, onset_env)
+                raw_beats = librosa.frames_to_time(beat_frames, sr=sr, hop_length=hop)
+                _, bar_indices, triplet_feel = _detect_meter_and_dynamic_downbeats(y, sr, beat_frames, onset_env)
+                raw_downbeats = raw_beats[bar_indices]
 
-    return _save_grid(raw_beats, raw_downbeats, duration_s, backend, t0, out_json)
+    return _save_grid(raw_beats, raw_downbeats, duration_s, backend, t0, out_json, triplet_feel=triplet_feel)
 
 
 def try_regular_beats(y: np.ndarray, sr: int, out_json: Path) -> bool:
@@ -352,7 +544,7 @@ def try_regular_beats(y: np.ndarray, sr: int, out_json: Path) -> bool:
     return True
 
 
-def _save_grid(raw_beats, raw_downbeats, duration_s, backend, t0, out_json):
+def _save_grid(raw_beats, raw_downbeats, duration_s, backend, t0, out_json, *, triplet_feel: bool = False):
     beats, downbeats, bpm, time_sig = _complete_beat_grid(
         raw_beats, raw_downbeats, duration_s, extend_start=backend != "regular_pulses"
     )
@@ -362,6 +554,7 @@ def _save_grid(raw_beats, raw_downbeats, duration_s, backend, t0, out_json):
         "duration_s": round(duration_s, 3),
         "bpm": bpm,
         "time_signature": time_sig,
+        "triplet_feel": bool(triplet_feel),
         "beats": beats,
         "downbeats": downbeats,
         "elapsed_sec": round(elapsed, 2),

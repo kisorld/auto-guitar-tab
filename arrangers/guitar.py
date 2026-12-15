@@ -1,13 +1,10 @@
-"""S7 吉他弹唱 & 指弹编排引擎：
-- 国内流行弹唱谱标准变调夹推导（C/G/Am/Em 开放指法，左手常驻 0~3 品）
-- 自动段落结构感知：前奏 (Intro) / 主歌 (Verse) / 副歌 (Chorus) / 间奏 (Interlude) / 尾奏 (Outro)
-- 真实日常练习【吉他弹唱谱】编排模型（默认首选音轨）：
-  1. 前奏/间奏：舒适低把位（0~5 品）器乐引子 + 和弦根音支点，进唱前半小节留出换气提示和弦；
-  2. 主歌（有人声演唱）：左手稳按开放和弦，右手交替经典抒情抓弦呼吸分解（根-3-抓12-3-2-3）与 53231323 分解，
-     半小节换和弦自动重锚新根音，乐句末尾智能加入顺阶低音经过音（Bass Walk，如 C->2.5->Am、G->2.6->Em）；
-  3. 副歌（情绪高潮）：自动推进至国民级民谣切分扫弦节奏型（↓ ↓↑ ‿↑↓↑ / 半小节 ↓ ↓↑），真实区分低音区重拍下扫 ↓ 与高音 1~3 弦轻巧回扫 ↑；
-  4. 尾奏/收尾：慢速琶音全音符柱式收束和弦。
-- 同时附带【纯分解弹唱谱（宿舍静音/全曲抒情）】与【指弹独奏参考谱（含人声主旋律+和弦）】供一键切换。
+"""S7 吉他弹唱 & 指弹编排引擎（高还原度升级版）：
+- 基于【全曲实际和弦集大横按率最小化】的智能变调夹推导（支持 C/G/D/A/E/Am/Em/Dm 开放指法，免疫五度调性误判）
+- 完整支持流行吉他核心和弦指法库：大小三和弦 + 斜杠转位低音（G/B, D/F#, C/E, Am/G, F/G 等）+ 七/挂留色彩和弦（7, maj7, m7, m7b5, sus4, add9）
+- 支持曲中动态 2/4 呼吸扩展小节（variable bar_ticks）与曲末升调（转调）标注
+- 真实前奏/间奏器乐 Riff 保留（双声部旋律+和弦根音，不再只留每小节第 1 拍 1 个音）
+- 原曲伴奏律动特征驱动（Audio-Driven Groove）：支持右手拍弦切音 (Dead Note x)、摇滚闷音推进 ({pm})、16分细腻分解、三连音/3/4华尔兹与经典民谣分解/扫弦
+- 乐句级八度连贯规划、指弹伴奏音高上限避让（杜绝抢 1 弦）、跨把位空弦撕裂抑制与同弦击勾弦 ({h}) / 滑音 ({sl}) 生成
 """
 from __future__ import annotations
 
@@ -26,14 +23,25 @@ from utils_io import load_config
 
 PITCH_NAMES = ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"]
 
-FRIENDLY_MAJOR_SHAPES = [(0, "C", 0.0), (7, "G", 0.12)]
-FRIENDLY_MINOR_SHAPES = [(9, "Am", 0.0), (4, "Em", 0.12)]
+FRIENDLY_MAJOR_SHAPES = [
+    (0, "C", 0.0),
+    (7, "G", 0.12),
+    (2, "D", 0.72),
+    (9, "A", 0.88),
+    (4, "E", 0.96),
+]
+FRIENDLY_MINOR_SHAPES = [
+    (9, "Am", 0.0),
+    (4, "Em", 0.12),
+    (2, "Dm", 0.72),
+]
 
 # 标准调弦各弦空弦 MIDI (1弦=64 高音E .. 6弦=40 低音E)
 STANDARD_STRING_MIDI: dict[int, int] = {1: 64, 2: 59, 3: 55, 4: 50, 5: 45, 6: 40}
 
-# 24 个常用吉他和弦标准指法库: (首选低音根音弦号, {弦号: 品格})
+# 流行吉他核心和弦标准指法库: (首选低音根音弦号, {弦号: 品格})
 CHORD_VOICINGS: dict[str, tuple[int, dict[int, int]]] = {
+    # --- 24 个基础大/小三和弦 ---
     "C": (5, {5: 3, 4: 2, 3: 0, 2: 1, 1: 0}),
     "Cm": (5, {5: 3, 4: 5, 3: 5, 2: 4, 1: 3}),
     "C#": (5, {5: 4, 4: 3, 3: 1, 2: 2, 1: 1}),
@@ -58,21 +66,87 @@ CHORD_VOICINGS: dict[str, tuple[int, dict[int, int]]] = {
     "Bbm": (5, {5: 1, 4: 3, 3: 3, 2: 2, 1: 1}),
     "B": (5, {5: 2, 4: 4, 3: 4, 2: 4, 1: 2}),
     "Bm": (5, {5: 2, 4: 4, 3: 4, 2: 3, 1: 2}),
+    # --- 流行吉他高频斜杠转位低音和弦 (全部保持在 0~4 品舒适把位) ---
+    "G/B": (5, {5: 2, 4: 0, 3: 0, 2: 3, 1: 3}),
+    "C/E": (6, {6: 0, 5: 3, 4: 2, 3: 0, 2: 1, 1: 0}),
+    "C/G": (6, {6: 3, 5: 3, 4: 2, 3: 0, 2: 1, 1: 0}),
+    "D/F#": (6, {6: 2, 4: 0, 3: 2, 2: 3, 1: 2}),
+    "Am/G": (6, {6: 3, 4: 2, 3: 2, 2: 1, 1: 0}),
+    "F/G": (6, {6: 3, 4: 3, 3: 2, 2: 1, 1: 0}),
+    "F/A": (5, {5: 0, 4: 3, 3: 2, 2: 1, 1: 1}),
+    "C/D": (4, {4: 0, 3: 0, 2: 1, 1: 0}),
+    "G/D": (4, {4: 0, 3: 0, 2: 0, 1: 3}),
+    "G/A": (5, {5: 0, 4: 0, 3: 0, 2: 0, 1: 3}),
+    "Em/D": (4, {4: 0, 3: 0, 2: 0, 1: 0}),
+    "A/C#": (5, {5: 4, 4: 2, 3: 2, 2: 2, 1: 0}),
+    "Bb/D": (4, {4: 0, 3: 3, 2: 3, 1: 1}),
+    "Bm/A": (5, {5: 0, 4: 4, 3: 4, 2: 3, 1: 2}),
+    # --- 七和弦 / 大七 / 小七 / 半减七 / 挂留 / 加九色彩和弦 ---
+    "C7": (5, {5: 3, 4: 2, 3: 3, 2: 1, 1: 0}),
+    "Cmaj7": (5, {5: 3, 4: 2, 3: 0, 2: 0, 1: 0}),
+    "Cadd9": (5, {5: 3, 4: 2, 3: 0, 2: 3, 1: 0}),
+    "Csus4": (5, {5: 3, 4: 3, 3: 0, 2: 1, 1: 1}),
+    "D7": (4, {4: 0, 3: 2, 2: 1, 1: 2}),
+    "Dmaj7": (4, {4: 0, 3: 2, 2: 2, 1: 2}),
+    "Dm7": (4, {4: 0, 3: 2, 2: 1, 1: 1}),
+    "Dm7b5": (4, {4: 0, 3: 1, 2: 1, 1: 1}),
+    "Dsus4": (4, {4: 0, 3: 2, 2: 3, 1: 3}),
+    "Dsus2": (4, {4: 0, 3: 2, 2: 3, 1: 0}),
+    "E7": (6, {6: 0, 5: 2, 4: 0, 3: 1, 2: 0, 1: 0}),
+    "Emaj7": (6, {6: 0, 5: 2, 4: 1, 3: 1, 2: 0, 1: 0}),
+    "Em7": (6, {6: 0, 5: 2, 4: 0, 3: 0, 2: 0, 1: 0}),
+    "Em7b5": (6, {6: 0, 5: 1, 4: 2, 3: 0, 2: 3, 1: 0}),
+    "Esus4": (6, {6: 0, 5: 2, 4: 2, 3: 2, 2: 0, 1: 0}),
+    "F7": (6, {6: 1, 5: 3, 4: 1, 3: 2, 2: 1, 1: 1}),
+    "Fmaj7": (4, {4: 3, 3: 2, 2: 1, 1: 0}),
+    "Fm7": (6, {6: 1, 5: 3, 4: 1, 3: 1, 2: 1, 1: 1}),
+    "Fsus4": (6, {6: 1, 5: 3, 4: 3, 3: 3, 2: 1, 1: 1}),
+    "F#7": (6, {6: 2, 5: 4, 4: 2, 3: 3, 2: 2, 1: 2}),
+    "F#m7": (6, {6: 2, 4: 2, 3: 2, 2: 2, 1: 2}),
+    "F#m7b5": (6, {6: 2, 4: 2, 3: 2, 2: 1, 1: 0}),
+    "G7": (6, {6: 3, 5: 2, 4: 0, 3: 0, 2: 0, 1: 1}),
+    "Gmaj7": (6, {6: 3, 4: 0, 3: 0, 2: 0, 1: 2}),
+    "Gm7": (6, {6: 3, 5: 5, 4: 3, 3: 3, 2: 3, 1: 3}),
+    "Gsus4": (6, {6: 3, 5: 3, 4: 0, 3: 0, 2: 1, 1: 3}),
+    "A7": (5, {5: 0, 4: 2, 3: 0, 2: 2, 1: 0}),
+    "Amaj7": (5, {5: 0, 4: 2, 3: 1, 2: 2, 1: 0}),
+    "Am7": (5, {5: 0, 4: 2, 3: 0, 2: 1, 1: 0}),
+    "Am7b5": (5, {5: 0, 4: 1, 3: 2, 2: 1, 1: 0}),
+    "Asus4": (5, {5: 0, 4: 2, 3: 2, 2: 3, 1: 0}),
+    "Asus2": (5, {5: 0, 4: 2, 3: 2, 2: 0, 1: 0}),
+    "Bb7": (5, {5: 1, 4: 3, 3: 1, 2: 3, 1: 1}),
+    "Bbmaj7": (5, {5: 1, 4: 3, 3: 2, 2: 3, 1: 1}),
+    "B7": (5, {5: 2, 4: 1, 3: 2, 2: 0, 1: 2}),
+    "Bm7": (5, {5: 2, 4: 0, 3: 2, 2: 0, 1: 2}),
+    "Bm7b5": (5, {5: 2, 4: 3, 3: 2, 2: 3}),
+    "Bsus4": (5, {5: 2, 4: 4, 3: 4, 2: 0, 1: 0}),
 }
+
+EASY_OPEN_CHORDS: set[str] = {
+    "C", "G", "D", "A", "E", "Am", "Em", "Dm",
+    "G/B", "D/F#", "C/E", "C/G", "Am/G", "F/G", "C/D", "G/D", "G/A", "Em/D", "A/C#",
+    "Cmaj7", "Cadd9", "C7", "D7", "Dmaj7", "Dm7", "Dsus4", "Dsus2",
+    "E7", "Em7", "Esus4", "Fmaj7", "F#m7b5", "G7", "Gmaj7", "Gsus4",
+    "A7", "Amaj7", "Am7", "Asus4", "Asus2", "B7", "Bm7", "Bm7b5", "Bsus4",
+}
+
+COMMON_SINGLE_BARRES: set[str] = {"F", "Bm", "F#m", "C#m", "F/A", "Bb/D"}
 
 # 经典民谣弹唱顺阶低音经过音连接表: (当前和弦, 下一小节和弦) -> (弦号, 品格)
 BASS_WALK_TRANSITIONS: dict[tuple[str, str], tuple[int, int]] = {
-    ("C", "Am"): (5, 2),   # C -> G/B(5弦2品) -> Am
-    ("Am", "C"): (5, 2),   # Am -> B(5弦2品) -> C
-    ("Am", "Em"): (6, 3),  # Am -> G(6弦3品) -> Em
-    ("Am", "F"): (6, 3),   # Am -> G(6弦3品) -> F
-    ("G", "Em"): (6, 2),   # G -> D/F#(6弦2品) -> Em
-    ("Em", "G"): (6, 2),   # Em -> F#(6弦2品) -> G
-    ("Em", "C"): (5, 2),   # Em -> B(5弦2品) -> C
-    ("G", "C"): (5, 2),    # G -> B(5弦2品) -> C
-    ("C", "G"): (5, 2),    # C -> B(5弦2品) -> G
-    ("D", "Bm"): (5, 4),   # D -> C#(5弦4品) -> Bm
-    ("D", "Em"): (6, 2),   # D/F#(6弦2品) -> Em
+    ("C", "Am"): (5, 2),
+    ("C", "Am7"): (5, 2),
+    ("Am", "C"): (5, 2),
+    ("Am", "Em"): (6, 3),
+    ("Am", "F"): (6, 3),
+    ("G", "Em"): (6, 2),
+    ("G", "Em7"): (6, 2),
+    ("Em", "G"): (6, 2),
+    ("Em", "C"): (5, 2),
+    ("G", "C"): (5, 2),
+    ("C", "G"): (5, 2),
+    ("D", "Bm"): (5, 4),
+    ("D", "Em"): (6, 2),
 }
 
 SECTION_LABELS_CN: dict[str, tuple[str, str]] = {
@@ -85,39 +159,170 @@ SECTION_LABELS_CN: dict[str, tuple[str, str]] = {
 }
 
 
-def choose_capo(key_root: int, key_mode: str, max_capo: int = 7) -> dict:
-    """将原曲调性映射为最易按的 C/G/Am/Em 开放指法调，并计算变调夹品位。"""
-    candidates = FRIENDLY_MAJOR_SHAPES if key_mode == "major" else FRIENDLY_MINOR_SHAPES
-    best = None
-    best_cost = 1e9
-    for shape_root, shape_name, penalty in candidates:
-        capo = (key_root - shape_root) % 12
-        if capo <= max_capo:
-            cost = capo * 0.35 + penalty
-            if cost < best_cost:
-                best_cost = cost
-                best = {
-                    "capo": capo,
-                    "shape_root": shape_root,
-                    "shape_key": shape_name,
-                    "original_key": f"{PITCH_NAMES[key_root]} {key_mode}",
-                }
-    if best is None:
+def get_chord_voicing(ch_name: str) -> tuple[int, dict[int, int]] | None:
+    """安全获取和弦按法：若特殊扩展或罕见斜杠转位未单独定义，自动优雅降级到同根音基础三和弦指法。"""
+    if not ch_name or ch_name in ("N", "-"):
+        return None
+    if ch_name in CHORD_VOICINGS:
+        return CHORD_VOICINGS[ch_name]
+    base = ch_name.split("/", 1)[0]
+    if base in CHORD_VOICINGS:
+        return CHORD_VOICINGS[base]
+    # 剥离色彩后缀回退到 maj / min
+    for p_name in sorted(PITCH_NAMES, key=len, reverse=True):
+        if base.startswith(p_name):
+            rest = base[len(p_name) :]
+            fallback = f"{p_name}m" if rest.startswith("m") and not rest.startswith("maj") else p_name
+            return CHORD_VOICINGS.get(fallback)
+    return None
+
+
+def transpose_chord_name(root: int, quality: str, capo: int, bass: int | None = None) -> str:
+    if root < 0 or quality == "none":
+        return "N"
+    rel_root = (root - capo) % 12
+    suffix_map = {
+        "maj": "",
+        "min": "m",
+        "7": "7",
+        "maj7": "maj7",
+        "m7": "m7",
+        "m7b5": "m7b5",
+        "sus4": "sus4",
+        "sus2": "sus2",
+        "add9": "add9",
+    }
+    suffix = suffix_map.get(quality, "m" if quality == "min" else "")
+    base_name = f"{PITCH_NAMES[rel_root]}{suffix}"
+    if bass is not None and int(bass) >= 0:
+        rel_bass = (int(bass) - capo) % 12
+        if rel_bass != rel_root:
+            slash_cand = f"{base_name}/{PITCH_NAMES[rel_bass]}"
+            if slash_cand in CHORD_VOICINGS:
+                return slash_cand
+    return base_name
+
+
+def _chord_grip_difficulty(shaped_name: str) -> float:
+    if shaped_name in EASY_OPEN_CHORDS:
+        return 0.04
+    if shaped_name in COMMON_SINGLE_BARRES:
+        return 0.85 if shaped_name == "F" else 0.92
+    base = shaped_name.split("/", 1)[0]
+    if base in EASY_OPEN_CHORDS:
+        return 0.12
+    if base in COMMON_SINGLE_BARRES:
+        return 0.95
+    return 2.55
+
+
+def choose_capo(
+    key_root: int,
+    key_mode: str,
+    max_capo: int = 7,
+    chords: list[dict] | None = None,
+) -> dict:
+    """将原曲调性映射为最易按的开放指法调并计算变调夹品位。
+    当提供全曲实际和弦序列 chords 时，联合最小化【全曲大横按持续时长代价 + 指法调陌生度 + 变调夹高度】，
+    即使上游发生五度调性误判（如 B major 误判为 F# major），也能自动锁定横按最少的真实开放指法调！
+    """
+    primary_chords = [c for c in (chords or []) if not c.get("modulated") and int(c.get("root", -1)) >= 0]
+    if not primary_chords:
+        # 无和弦上下文时保持经典 C/G/Am/Em 查表兼容行为
+        candidates = FRIENDLY_MAJOR_SHAPES[:2] if key_mode == "major" else FRIENDLY_MINOR_SHAPES[:2]
+        best = None
+        best_cost = 1e9
+        for shape_root, shape_name, penalty in candidates:
+            capo = (key_root - shape_root) % 12
+            if capo <= max_capo:
+                cost = capo * 0.35 + penalty
+                if cost < best_cost:
+                    best_cost = cost
+                    best = {
+                        "capo": capo,
+                        "shape_root": shape_root,
+                        "shape_key": shape_name,
+                        "original_key": f"{PITCH_NAMES[key_root]} {key_mode}",
+                    }
+        if best is not None:
+            return best
         return {
             "capo": 0,
             "shape_root": key_root,
             "shape_key": f"{PITCH_NAMES[key_root]}{'' if key_mode == 'major' else 'm'}",
             "original_key": f"{PITCH_NAMES[key_root]} {key_mode}",
         }
-    return best
 
+    total_beats = sum(max(1.0, float(c["end_beat"]) - float(c["start_beat"])) for c in primary_chords)
+    shape_table = FRIENDLY_MAJOR_SHAPES if key_mode == "major" else FRIENDLY_MINOR_SHAPES
 
-def transpose_chord_name(root: int, quality: str, capo: int) -> str:
-    if root < 0 or quality == "none":
-        return "N"
-    rel_root = (root - capo) % 12
-    suffix = "m" if quality == "min" else ""
-    return f"{PITCH_NAMES[rel_root]}{suffix}"
+    # 识别和弦集合在各品位 Capo 下最匹配的开放调指法与实际按弦难度
+    best_plan: dict | None = None
+    best_total_cost = 1e9
+
+    for capo in range(0, max_capo + 1):
+        grip_cost_sum = 0.0
+        shaped_beat_weights: dict[str, float] = {}
+        for c in primary_chords:
+            dur_b = max(1.0, float(c["end_beat"]) - float(c["start_beat"]))
+            s_name = transpose_chord_name(int(c["root"]), str(c["quality"]), capo, c.get("bass"))
+            grip_cost_sum += dur_b * _chord_grip_difficulty(s_name)
+            base_s = s_name.split("/", 1)[0]
+            shaped_beat_weights[base_s] = shaped_beat_weights.get(base_s, 0.0) + dur_b
+
+        avg_grip_cost = grip_cost_sum / max(1.0, total_beats)
+
+        # 挑选在该 Capo 下最契合本曲顺阶和弦与原调关系的指法调名（如 C / G / D / A / E 或 Am / Em / Dm）
+        best_shape_for_capo = None
+        best_shape_score = 1e9
+        for shape_root, shape_name, shape_pen in shape_table:
+            implied_concert_root = (shape_root + capo) % 12
+            # 与上游识别调一致给首选奖励；若相差纯五度/纯四度（常见五度混淆），只要和弦按法显著更轻松也允许纠偏
+            semi_dist = (implied_concert_root - key_root) % 12
+            if semi_dist == 0:
+                key_align_pen = 0.0
+            elif semi_dist in (5, 7):
+                key_align_pen = 0.42
+            else:
+                key_align_pen = 1.65
+
+            # 检查该开放指法调的主和弦与属/下属和弦是否在谱面真实出现
+            if key_mode == "major":
+                core_names = {
+                    PITCH_NAMES[shape_root],
+                    PITCH_NAMES[(shape_root + 5) % 12],
+                    PITCH_NAMES[(shape_root + 7) % 12],
+                    f"{PITCH_NAMES[(shape_root + 9) % 12]}m",
+                }
+            else:
+                core_names = {
+                    f"{PITCH_NAMES[shape_root]}m",
+                    PITCH_NAMES[(shape_root + 3) % 12],
+                    PITCH_NAMES[(shape_root + 8) % 12],
+                    PITCH_NAMES[(shape_root + 10) % 12],
+                }
+            core_cov = sum(w for nm, w in shaped_beat_weights.items() if nm in core_names) / max(1.0, total_beats)
+            s_cost = shape_pen + key_align_pen - 0.55 * core_cov
+            if s_cost < best_shape_score:
+                best_shape_score = s_cost
+                best_shape_for_capo = (shape_root, shape_name, implied_concert_root)
+
+        if best_shape_for_capo is None:
+            continue
+        sh_root, sh_name, implied_root = best_shape_for_capo
+        total_cost = avg_grip_cost * 2.1 + best_shape_score + capo * 0.14
+        if total_cost < best_total_cost:
+            best_total_cost = total_cost
+            best_plan = {
+                "capo": capo,
+                "shape_root": sh_root,
+                "shape_key": sh_name,
+                "original_key": f"{PITCH_NAMES[implied_root]} {key_mode}",
+            }
+
+    if best_plan is not None:
+        return best_plan
+    return choose_capo(key_root, key_mode, max_capo=max_capo, chords=None)
 
 
 def build_chord_diagrams_metadata(shaped_chords: list[dict]) -> list[dict]:
@@ -126,13 +331,12 @@ def build_chord_diagrams_metadata(shaped_chords: list[dict]) -> list[dict]:
     diagrams: list[dict] = []
     for ch in shaped_chords:
         name = ch["name"]
-        if name in seen or name not in CHORD_VOICINGS:
+        voicing = get_chord_voicing(name)
+        if name in seen or voicing is None:
             continue
         seen.add(name)
-        bass_s, shape = CHORD_VOICINGS[name]
-        # alphaTex \chord 顺序为 1弦(高音E) -> 6弦(低音E)，不弹的弦用 "x"
+        bass_s, shape = voicing
         frets_1_to_6 = [shape[s] if s in shape else "x" for s in range(1, 7)]
-        # 文本习惯顺序为 6弦 -> 1弦，如 C: x32010
         grip_6_to_1 = "".join(str(shape[s]) if s in shape else "x" for s in range(6, 0, -1))
         diagrams.append(
             {
@@ -152,7 +356,7 @@ def fold_pitch_to_guitar(
     min_midi: int = 40,
     max_midi: int = 76,
 ) -> list[dict]:
-    """减去变调夹偏移后，将旋律折算进吉他舒适音区。"""
+    """减去变调夹偏移后，按乐句（Phrase）为单位整体规划八度并折算进吉他音区，保护副歌高潮旋律线条不断裂。"""
     if not notes:
         return []
 
@@ -161,25 +365,56 @@ def fold_pitch_to_guitar(
     if mode in ("ARRANGE", "LEAD") and rel_pitches:
         best_score = -1e9
         for shift in (0, 12, -12, 24, -24):
-            in_upper_melody = sum(1 for p in rel_pitches if 57 <= (p + shift) <= 74)
+            in_upper_melody = sum(1 for p in rel_pitches if 57 <= (p + shift) <= min(75, max_midi))
             in_playable = sum(1 for p in rel_pitches if 52 <= (p + shift) <= max_midi)
             too_high = sum(1 for p in rel_pitches if (p + shift) > max_midi)
-            score = in_upper_melody * 2.5 + in_playable * 1.0 - too_high * 1.5 - abs(shift) * 0.01
+            score = in_upper_melody * 2.5 + in_playable * 1.0 - too_high * 1.6 - abs(shift) * 0.01
             if score > best_score:
                 best_score = score
                 global_shift = shift
 
-    melody_floor = 52 if mode in ("ARRANGE", "LEAD") else min_midi
-    adapted = []
+    melody_floor = max(min_midi, 52) if mode in ("ARRANGE", "LEAD") else min_midi
+    if melody_floor > max_midi:
+        melody_floor = min_midi
+
+    # 按唱词换气间隔 (>= 0.70s) 划分乐句，同一乐句尽量采用统一的局部八度偏移以维持旋律起伏方向
+    phrases: list[list[dict]] = []
     for n in notes:
-        p = int(n["pitch"]) - capo + global_shift
-        while p < melody_floor:
-            p += 12
-        while p > max_midi:
-            p -= 12
-        item = dict(n)
-        item["rel_pitch"] = p
-        adapted.append(item)
+        if (
+            phrases
+            and mode in ("ARRANGE", "LEAD")
+            and (float(n.get("onset_s", 0.0)) - float(phrases[-1][-1].get("offset_s", 0.0))) < 0.70
+        ):
+            phrases[-1].append(n)
+        else:
+            phrases.append([n])
+
+    adapted: list[dict] = []
+    for phrase in phrases:
+        phrase_shift = global_shift
+        if mode in ("ARRANGE", "LEAD") and len(phrase) >= 2:
+            base_ps = [int(x["pitch"]) - capo for x in phrase]
+            best_ph_sc = -1e9
+            for cand_sh in (global_shift, global_shift - 12, global_shift + 12):
+                in_bounds = sum(1 for p in base_ps if melody_floor <= (p + cand_sh) <= max_midi)
+                # 严厉惩罚需要在同一乐句内部硬折八度的情况
+                wraps = len(base_ps) - in_bounds
+                sc = in_bounds * 3.0 - wraps * 2.5 - (0.35 if cand_sh != global_shift else 0.0)
+                if sc > best_ph_sc:
+                    best_ph_sc = sc
+                    phrase_shift = cand_sh
+
+        for n in phrase:
+            p = int(n["pitch"]) - capo + phrase_shift
+            while p < melody_floor:
+                p += 12
+            while p > max_midi:
+                p -= 12
+            if p < min_midi:
+                p = min_midi
+            item = dict(n)
+            item["rel_pitch"] = p
+            adapted.append(item)
     return adapted
 
 
@@ -225,7 +460,11 @@ def _enumerate_group_fingerings(
         open_cnt = len(combo) - len(fretted)
         mean_fret = float(np.mean(fretted)) if fretted else 0.0
         string_pen = sum(max(0, s - 3) * 0.45 for s, _ in combo) if prefer_high_strings else 0.0
-        cost = w_span * span + w_fret * mean_fret - w_open * open_cnt + string_pen
+        # 抑制“空弦 + 高把位(>=6品)”的反物理手位撕裂组合（如 10.1 + 0.3），引导同把位自然按弦
+        high_open_tear_pen = 0.0
+        if open_cnt > 0 and fretted and max(fretted) >= 6:
+            high_open_tear_pen = (max(fretted) - 5) * 0.62
+        cost = w_span * span + w_fret * mean_fret - w_open * open_cnt + string_pen + high_open_tear_pen
         combo_sorted = sorted(combo, key=lambda x: x[0])
         valid.append((cost, mean_fret, combo_sorted))
 
@@ -233,13 +472,24 @@ def _enumerate_group_fingerings(
     return valid[:max_candidates]
 
 
+def _velocity_to_dynamics(vel: float) -> str:
+    if vel >= 0.82:
+        return "f"
+    if vel >= 0.56:
+        return "mf"
+    if vel >= 0.34:
+        return "mp"
+    return "p"
+
+
 def assign_fingerings_dp(
     chord_groups: list[dict],
     guitar_cfg: dict,
     prefer_high_strings: bool = False,
     max_fret_override: int | None = None,
+    annotate_articulations: bool = False,
 ) -> list[dict]:
-    """使用 Viterbi 动态规划分配最顺手的弦与品格。"""
+    """使用 Viterbi 动态规划分配最顺手的弦与品格，支持保留动态层次与同弦连奏（击勾弦/滑音）。"""
     if not chord_groups:
         return []
 
@@ -251,7 +501,6 @@ def assign_fingerings_dp(
     max_cands = int(guitar_cfg.get("max_candidates_per_group", 50))
     weights = dict(guitar_cfg.get("weights", {}))
     if max_fret_override is not None and max_fret_override <= 7:
-        # 前奏/间奏弹唱引子强烈偏好 0~5 品第一把位，方便立刻接主歌开放和弦
         weights["fret_height"] = float(weights.get("fret_height", 0.35)) * 1.9
         weights["open_string_bonus"] = float(weights.get("open_string_bonus", 0.55)) * 1.35
     w_shift = float(weights.get("position_shift", 1.6))
@@ -291,6 +540,7 @@ def assign_fingerings_dp(
 
     for t in range(1, n_steps):
         curr_cands = all_candidates[t]
+        prev_cands = all_candidates[t - 1]
         prev_costs = dp_costs[t - 1]
         prev_pos = dp_hand_pos[t - 1]
 
@@ -298,15 +548,25 @@ def assign_fingerings_dp(
         cur_ptr_arr = np.zeros(len(curr_cands), dtype=int)
         cur_pos_arr = np.zeros(len(curr_cands), dtype=float)
 
-        for j, (local_cost, hand_pos, _) in enumerate(curr_cands):
+        for j, (local_cost, hand_pos, curr_combo) in enumerate(curr_cands):
+            # 单音旋律相邻音同弦/邻弦音色连贯微奖，减少无谓跨三根弦跳跃
+            str_jump_pen = np.zeros(len(prev_cands), dtype=float)
+            if len(curr_combo) == 1:
+                cs = curr_combo[0][0]
+                for pi, (_, _, p_combo) in enumerate(prev_cands):
+                    if len(p_combo) == 1:
+                        ds = abs(cs - p_combo[0][0])
+                        if ds >= 2:
+                            str_jump_pen[pi] = (ds - 1) * 0.28
+
             if hand_pos == 0.0:
-                trans_costs = prev_costs + local_cost
+                trans_costs = prev_costs + local_cost + str_jump_pen
                 best_i = int(np.argmin(trans_costs))
                 cur_cost_arr[j] = trans_costs[best_i]
                 cur_ptr_arr[j] = best_i
                 cur_pos_arr[j] = prev_pos[best_i]
             else:
-                trans_costs = prev_costs + local_cost + w_shift * np.abs(hand_pos - prev_pos)
+                trans_costs = prev_costs + local_cost + w_shift * np.abs(hand_pos - prev_pos) + str_jump_pen
                 best_i = int(np.argmin(trans_costs))
                 cur_cost_arr[j] = trans_costs[best_i]
                 cur_ptr_arr[j] = best_i
@@ -322,15 +582,49 @@ def assign_fingerings_dp(
         chosen_indices[t - 1] = int(dp_ptrs[t][chosen_indices[t]])
 
     arranged_events = []
-    for grp, idx in zip(chord_groups, chosen_indices):
-        _, _, positions = all_candidates[len(arranged_events)][idx]
-        arranged_events.append(
+    for step_i, (grp, idx) in enumerate(zip(chord_groups, chosen_indices)):
+        _, _, positions = all_candidates[step_i][idx]
+        mean_vel = float(np.mean([float(n.get("velocity", 0.6)) for n in grp["notes"]])) if grp.get("notes") else 0.6
+        pos_dicts = [
             {
-                "start_tick": grp["start_tick"],
-                "dur_ticks": grp["dur_ticks"],
-                "positions": [{"string": s, "fret": f} for s, f in positions],
+                "string": s,
+                "fret": f,
+                # 在指弹/原版复音模式下对中低音弦赋予自然共鸣延音（后续导出器会在换和弦边界自动止音防串音）
+                "let_ring": bool(annotate_articulations and (s >= 4 or len(positions) >= 2)),
             }
-        )
+            for s, f in positions
+        ]
+        ev: dict = {
+            "start_tick": grp["start_tick"],
+            "dur_ticks": grp["dur_ticks"],
+            "positions": pos_dicts,
+        }
+        if annotate_articulations:
+            ev["dynamics"] = _velocity_to_dynamics(mean_vel)
+            if len(pos_dicts) >= 3:
+                ev["brush_type"] = "bd"
+                ev["brush_ticks"] = 68
+        arranged_events.append(ev)
+
+    # 为相邻短时值同弦大二度/小二度单音标记地道击勾弦 {h} 或短滑音 {sl}
+    if annotate_articulations and len(arranged_events) >= 2:
+        for i in range(len(arranged_events) - 1):
+            cur_ev = arranged_events[i]
+            nxt_ev = arranged_events[i + 1]
+            if (
+                len(cur_ev["positions"]) == 1
+                and len(nxt_ev["positions"]) == 1
+                and cur_ev["dur_ticks"] <= 2
+                and cur_ev["start_tick"] + cur_ev["dur_ticks"] == nxt_ev["start_tick"]
+            ):
+                p0, p1 = cur_ev["positions"][0], nxt_ev["positions"][0]
+                if p0["string"] == p1["string"] and p0["fret"] != p1["fret"]:
+                    df = abs(int(p1["fret"]) - int(p0["fret"]))
+                    if 1 <= df <= 2 and min(int(p0["fret"]), int(p1["fret"])) <= 5:
+                        p0["hammer_pull"] = True
+                    elif df in (2, 3) and int(p0["fret"]) >= 2 and int(p1["fret"]) >= 2:
+                        p0["slide"] = True
+
     return arranged_events
 
 
@@ -350,6 +644,123 @@ def _within_span(frets: list[int], max_span: int = 4) -> bool:
     return (max(nz) - min(nz)) <= max_span
 
 
+def _build_bar_specs(
+    beats: np.ndarray,
+    downbeats: np.ndarray,
+    bar_beat_starts_meta: list[int],
+    default_beats_per_bar: int,
+    base_ticks_per_beat: int,
+    min_required_ticks: int,
+) -> tuple[list[dict], float]:
+    """根据强拍序列构建每小节精确起止 tick 与拍号规格表（原生支持曲中 2/4 呼吸过渡小节与常规恒定拍号）。"""
+    std_bar_ticks = default_beats_per_bar * base_ticks_per_beat
+
+    starts: list[int] = []
+    if bar_beat_starts_meta:
+        starts = sorted(set(int(x) for x in bar_beat_starts_meta if int(x) >= 0))
+    elif len(downbeats) > 0 and len(beats) > 0:
+        for db in downbeats:
+            k = int(np.argmin(np.abs(beats - float(db))))
+            if not starts or k > starts[-1]:
+                starts.append(k)
+
+    if not starts:
+        pickup_shift_beats = 0.0
+        n_bars = max(1, int(np.ceil(max(std_bar_ticks, min_required_ticks) / std_bar_ticks)))
+        specs = [
+            {
+                "bar_idx": i,
+                "start_tick": i * std_bar_ticks,
+                "end_tick": (i + 1) * std_bar_ticks,
+                "dur_ticks": std_bar_ticks,
+                "ts": [default_beats_per_bar, 4],
+            }
+            for i in range(n_bars)
+        ]
+        return specs, pickup_shift_beats
+
+    first_bar_beat = starts[0] % default_beats_per_bar
+    pickup_shift_beats = float((default_beats_per_bar - first_bar_beat) % default_beats_per_bar)
+    shift_ticks = int(round(pickup_shift_beats * base_ticks_per_beat))
+
+    shifted_bar_ticks: list[int] = []
+    if shift_ticks > 0 and starts[0] > 0:
+        # 补入首强拍前的完整对齐小节起点 0
+        cur_pre = starts[0] * base_ticks_per_beat + shift_ticks - std_bar_ticks
+        pre_list = []
+        while cur_pre >= 0:
+            pre_list.append(cur_pre)
+            cur_pre -= std_bar_ticks
+        pre_list.reverse()
+        shifted_bar_ticks.extend(pre_list)
+
+    for b_idx in starts:
+        t_pos = b_idx * base_ticks_per_beat + shift_ticks
+        if not shifted_bar_ticks or t_pos > shifted_bar_ticks[-1]:
+            shifted_bar_ticks.append(t_pos)
+
+    if not shifted_bar_ticks or shifted_bar_ticks[0] > 0:
+        shifted_bar_ticks.insert(0, 0)
+
+    # 规范每小节宽度：仅接受标准拍号（4/4=16 ticks, 3/4=12 ticks）或曲中真实的 2/4 过渡小节（8 ticks）
+    specs: list[dict] = []
+    cursor = 0
+    for i in range(len(shifted_bar_ticks) - 1):
+        raw_gap = shifted_bar_ticks[i + 1] - cursor
+        if raw_gap <= 0:
+            continue
+        while raw_gap > std_bar_ticks:
+            specs.append(
+                {
+                    "bar_idx": len(specs),
+                    "start_tick": cursor,
+                    "end_tick": cursor + std_bar_ticks,
+                    "dur_ticks": std_bar_ticks,
+                    "ts": [default_beats_per_bar, 4],
+                }
+            )
+            cursor += std_bar_ticks
+            raw_gap -= std_bar_ticks
+        if default_beats_per_bar == 4 and raw_gap == 8:
+            dur_t, ts_pair = 8, [2, 4]
+        elif default_beats_per_bar == 3 and raw_gap == 12:
+            dur_t, ts_pair = 12, [3, 4]
+        else:
+            dur_t, ts_pair = std_bar_ticks, [default_beats_per_bar, 4]
+        specs.append(
+            {
+                "bar_idx": len(specs),
+                "start_tick": cursor,
+                "end_tick": cursor + dur_t,
+                "dur_ticks": dur_t,
+                "ts": ts_pair,
+            }
+        )
+        cursor += dur_t
+
+    target_end = max(std_bar_ticks, min_required_ticks)
+    while cursor < target_end or not specs:
+        specs.append(
+            {
+                "bar_idx": len(specs),
+                "start_tick": cursor,
+                "end_tick": cursor + std_bar_ticks,
+                "dur_ticks": std_bar_ticks,
+                "ts": [default_beats_per_bar, 4],
+            }
+        )
+        cursor += std_bar_ticks
+
+    return specs, pickup_shift_beats
+
+
+def _bar_index_for_tick(bar_specs: list[dict], tick: int) -> int:
+    for sp in bar_specs:
+        if sp["start_tick"] <= tick < sp["end_tick"]:
+            return sp["bar_idx"]
+    return max(0, len(bar_specs) - 1)
+
+
 def detect_song_sections(
     folded_notes: list[dict],
     num_bars: int,
@@ -358,25 +769,26 @@ def detect_song_sections(
     pickup_shift_beats: float,
     beat_energy: list[float] | None = None,
     tab_source: str = "vocals",
+    bar_specs: list[dict] | None = None,
 ) -> list[str]:
-    """根据人声/器乐分布、伴奏能量与旋律音高包络，自动划分每小节段落类型：
-    INTRO (前奏) / VERSE (主歌) / CHORUS (副歌) / INTERLUDE (间奏) / OUTRO (尾奏)。
-    """
+    """根据人声/器乐分布、伴奏能量与旋律音高包络划分段落，抑制歌手短换气引起的伪间奏抽搐切换。"""
     if num_bars <= 0:
         return []
 
-    beats_per_bar = max(1, ticks_per_bar // base_ticks_per_beat)
+    specs = bar_specs or [
+        {"bar_idx": i, "start_tick": i * ticks_per_bar, "end_tick": (i + 1) * ticks_per_bar, "dur_ticks": ticks_per_bar}
+        for i in range(num_bars)
+    ]
     vocal_cnt = np.zeros(num_bars, dtype=int)
     inst_cnt = np.zeros(num_bars, dtype=int)
     vocal_pitches_per_bar: list[list[int]] = [[] for _ in range(num_bars)]
 
-    has_explicit_inst = any(n.get("note_role") == "inst" for n in folded_notes)
     has_vocals_in_source = "vocals" in str(tab_source)
 
     for n in folded_notes:
         sb = float(n["onset_beat"]) + pickup_shift_beats
         st = max(0, int(round(sb * base_ticks_per_beat)))
-        b = min(num_bars - 1, st // ticks_per_bar)
+        b = _bar_index_for_tick(specs, st)
         role = n.get("note_role")
         if role == "inst" or (not has_vocals_in_source and role != "vocal"):
             inst_cnt[b] += 1
@@ -384,14 +796,8 @@ def detect_song_sections(
             vocal_cnt[b] += 1
             vocal_pitches_per_bar[b].append(int(n["pitch"]))
 
-    # 若旧缓存任务未区分 note_role（全部默认为 vocal），但开头有明显器乐引子或长空拍
-    if not has_explicit_inst and has_vocals_in_source and num_bars >= 16:
-        # 仅将真正没有音符的前导/尾随空白小节标为前奏/尾奏
-        pass
-
     vocal_bars = [b for b in range(num_bars) if vocal_cnt[b] > 0]
     if not vocal_bars:
-        # 纯器乐曲但选择了弹唱伴奏模式：前 4 小节前奏，中间主歌/副歌按能量划分，最后 2 小节尾奏
         sections = ["VERSE"] * num_bars
         if num_bars >= 12:
             for b in range(min(4, num_bars)):
@@ -411,32 +817,30 @@ def detect_song_sections(
         for b in range(last_v + 1, num_bars):
             sections[b] = "OUTRO"
 
-    # 识别中间连续 >= 2 小节无人声演唱的段落为间奏 (INTERLUDE)
+    # 仅当曲中连续 >= 4 小节无人声演唱时才标为真正的器乐间奏 (INTERLUDE)，避免歌手 2 小节换气打断副歌扫弦
     b = first_v
     while b <= last_v:
         if vocal_cnt[b] == 0:
             g_end = b
             while g_end <= last_v and vocal_cnt[g_end] == 0:
                 g_end += 1
-            if g_end - b >= 2:
+            if g_end - b >= 4:
                 for k in range(b, g_end):
                     sections[k] = "INTERLUDE"
             b = g_end
         else:
             b += 1
 
-    # 在有人声的段落中区分【主歌 VERSE】与【副歌 CHORUS】（仅对 >= 12 小节的真实歌曲启用副歌扫弦升级）
     if num_bars >= 12:
         bar_energy = np.zeros(num_bars, dtype=float)
         if beat_energy and len(beat_energy) > 0:
             be_arr = np.asarray(beat_energy, dtype=float)
             for b_i in range(num_bars):
-                bt0 = max(0, int(round(b_i * beats_per_bar - pickup_shift_beats)))
-                bt1 = max(bt0 + 1, int(round((b_i + 1) * beats_per_bar - pickup_shift_beats)))
+                bt0 = max(0, int(round(specs[b_i]["start_tick"] / base_ticks_per_beat - pickup_shift_beats)))
+                bt1 = max(bt0 + 1, int(round(specs[b_i]["end_tick"] / base_ticks_per_beat - pickup_shift_beats)))
                 if bt0 < len(be_arr):
                     bar_energy[b_i] = float(np.mean(be_arr[bt0 : min(len(be_arr), bt1)]))
         else:
-            # 兼容无 beat_energy 的旧缓存：用每小节旋律密度近似
             max_vc = max(1, int(np.max(vocal_cnt)))
             bar_energy = vocal_cnt.astype(float) / max_vc
 
@@ -459,7 +863,6 @@ def detect_song_sections(
             e_norm = np.clip((bar_energy - e_lo) / max(0.08, e_hi - e_lo), 0.0, 1.0)
             intensity = 0.58 * e_norm + 0.42 * bar_pitch_score
 
-            # 按 4 小节乐句块平滑判定副歌（保证第一段开头至少 4 小节为主歌叙事分解，情绪递进自然）
             verse_indices = [i for i in range(num_bars) if sections[i] == "VERSE"]
             thresh = max(0.54, float(np.percentile(intensity[verse_indices], 55)))
             min_chorus_bar = first_v + min(8, max(4, len(verse_indices) // 4))
@@ -469,7 +872,6 @@ def detect_song_sections(
                 if sections[b_cursor] != "VERSE":
                     b_cursor += 1
                     continue
-                # 取最多 4 小节的同段窗口
                 win = []
                 while len(win) < 4 and (b_cursor + len(win)) <= last_v and sections[b_cursor + len(win)] == "VERSE":
                     win.append(b_cursor + len(win))
@@ -478,15 +880,18 @@ def detect_song_sections(
                         sections[w_b] = "CHORUS"
                 b_cursor += max(1, len(win))
 
+            # 平滑消除夹在两段副歌之间仅 1~2 小节的孤立跌落，保持副歌律动完整贯通
+            for b_i in range(first_v + 1, last_v):
+                if sections[b_i] == "VERSE" and sections[b_i - 1] == "CHORUS":
+                    if (b_i + 1 <= last_v and sections[b_i + 1] == "CHORUS") or (
+                        b_i + 2 <= last_v and sections[b_i + 1] == "VERSE" and sections[b_i + 2] == "CHORUS" and intensity[b_i] >= thresh * 0.82
+                    ):
+                        sections[b_i] = "CHORUS"
+
     return sections
 
 
-def _strum_positions(shape: dict[int, int], bass_s: int, region: str) -> list[dict]:
-    """构建符合真人手腕扫弦物理规律的弦组：
-    - 'bass': 重拍低音区下扫（根音弦 + 相邻 2 根中低音弦，稳固底盘不吵闹）
-    - 'full': 饱满全和弦下扫（从根音弦扫到 1/2 弦）
-    - 'treble': 轻巧手腕上挑回扫（仅扫高音 1~3 弦，彻底告别机器感全弦齐响！）
-    """
+def _strum_positions(shape: dict[int, int], bass_s: int, region: str, let_ring: bool = True) -> list[dict]:
     valid_strings = sorted(s for s in shape.keys() if s <= bass_s)
     if region == "bass":
         picked = [s for s in sorted(valid_strings, reverse=True) if s >= 3][:3]
@@ -500,40 +905,124 @@ def _strum_positions(shape: dict[int, int], bass_s: int, region: str) -> list[di
         picked = valid_strings
 
     return sorted(
-        [{"string": s, "fret": shape[s], "let_ring": True} for s in picked],
+        [{"string": s, "fret": shape[s], "let_ring": let_ring} for s in picked],
         key=lambda x: x["string"],
     )
 
 
+def _slap_mute_positions() -> list[dict]:
+    """右手拍弦切音符号（fret 保持 int 0 兼容数值检查，dead=True 导出为 x.2 x.3 x.4）。"""
+    return [
+        {"string": 2, "fret": 0, "dead": True, "let_ring": False},
+        {"string": 3, "fret": 0, "dead": True, "let_ring": False},
+        {"string": 4, "fret": 0, "dead": True, "let_ring": False},
+    ]
+
+
 def _bar_chord_segments(shaped_chords: list[dict], b_start: int, b_end: int) -> list[tuple[int, int, str]]:
-    """提取单小节内的和弦切分段落（规整到 2-tick 八分网格，过滤碎抖动）。"""
     segs: list[tuple[int, int, str]] = []
     for ch in shaped_chords:
         ov_s = max(b_start, int(ch["start_tick"]))
         ov_e = min(b_end, int(ch["end_tick"]))
-        if ov_e - ov_s >= 2 and ch["name"] in CHORD_VOICINGS:
+        if ov_e - ov_s >= 2 and get_chord_voicing(ch["name"]) is not None:
             if segs and segs[-1][2] == ch["name"] and ov_s <= segs[-1][1]:
                 segs[-1] = (segs[-1][0], ov_e, ch["name"])
             else:
                 segs.append((ov_s, ov_e, ch["name"]))
     if not segs:
         fallback = _chord_at_tick(shaped_chords, b_start)
-        if fallback and fallback in CHORD_VOICINGS:
+        if fallback and get_chord_voicing(fallback) is not None:
             segs = [(b_start, b_end, fallback)]
+    # 补齐小节内间隙以确保小节内和弦覆盖连续
+    if segs:
+        if segs[0][0] > b_start:
+            segs[0] = (b_start, segs[0][1], segs[0][2])
+        if segs[-1][1] < b_end:
+            segs[-1] = (segs[-1][0], b_end, segs[-1][2])
     return segs
 
 
 def _tempo_tier(bpm: float) -> str:
-    """按曲速划分右手弹唱律动档位，防止中快歌塞满密集八分音符导致赶拍、手忙脚乱：
-    - 'ballad' (< 86 BPM): 慢板抒情，适合细腻八分分解 (53231323) 与慢歌切分扫弦
-    - 'mid'    (86 ~ 106 BPM): 中速叙事，第 1 拍四分音符扎稳根音留白，从容不赶拍
-    - 'upbeat' (>= 106 BPM): 轻快中快板，采用经典四分“根音-抓弦 (咚-嚓-咚-嚓)”与稳健四分推进扫弦
-    """
     if bpm >= 106.0:
         return "upbeat"
     if bpm >= 86.0:
         return "mid"
     return "ballad"
+
+
+def _render_intro_riff_bar(
+    b_start: int,
+    b_end: int,
+    segs: list[tuple[int, int, str]],
+    bar_hook_evs: list[dict],
+    max_span: int = 4,
+) -> list[dict]:
+    """编排完整保留原曲旋律记忆点的前奏/间奏双声部指弹小节（旋律 + 和弦根音支点 + 长音间隙内音衔接）。"""
+    ordered = sorted(bar_hook_evs, key=lambda e: int(e["start_tick"]))
+    seg_starts = {s0 for s0, _, _ in segs}
+    bar_dur = b_end - b_start
+    half_tick = b_start + bar_dur // 2
+
+    riff_evs: list[dict] = []
+    for idx, ev in enumerate(ordered):
+        st = max(b_start, int(ev["start_tick"]))
+        nxt_st = int(ordered[idx + 1]["start_tick"]) if (idx + 1 < len(ordered)) else b_end
+        dur = max(1, min(int(ev["dur_ticks"]), nxt_st - st, b_end - st))
+        pos = [dict(p) for p in ev["positions"]]
+        ch_here = _chord_at_tick(
+            [{"start_tick": s0, "end_tick": s1, "name": cn} for s0, s1, cn in segs],
+            st,
+        )
+        voicing = get_chord_voicing(ch_here or "")
+        is_anchor = (st == b_start) or (st == half_tick and bar_dur >= 16) or (st in seg_starts)
+
+        # 在小节首拍或换和弦点为单音前奏 Riff 叠上当前和弦低音根音，形成饱满原声吉他引子
+        if is_anchor and voicing is not None and len(pos) == 1:
+            bass_s, shape = voicing
+            ms, mf = int(pos[0]["string"]), int(pos[0]["fret"])
+            bf = shape[bass_s]
+            if bass_s > ms and _within_span([mf, bf], max_span):
+                pos = sorted(
+                    [
+                        {"string": ms, "fret": mf, "let_ring": len(segs) == 1},
+                        {"string": bass_s, "fret": bf, "let_ring": len(segs) == 1},
+                    ],
+                    key=lambda x: x["string"],
+                )
+            else:
+                pos[0]["let_ring"] = len(segs) == 1
+        else:
+            for p in pos:
+                p["let_ring"] = len(segs) == 1
+
+        riff_evs.append(
+            {
+                "start_tick": st,
+                "dur_ticks": dur,
+                "positions": pos,
+                "dynamics": "mf" if is_anchor else "mp",
+                "brush_type": "bd" if len(pos) >= 2 else None,
+                "brush_ticks": 68 if len(pos) >= 2 else 0,
+            }
+        )
+
+        # 若前奏长音留白 >= 6 ticks，在旋律音下方轻补分解和弦内音维持前奏律动不断层
+        gap_after = min(nxt_st, b_end) - (st + dur)
+        if gap_after >= 4 and voicing is not None:
+            mel_pitch = min(STANDARD_STRING_MIDI[int(p["string"])] + int(p["fret"]) for p in pos)
+            pseudo_chords = [{"start_tick": s0, "end_tick": s1, "name": cn} for s0, s1, cn in segs]
+            riff_evs.extend(
+                _generate_arpeggio_fill(
+                    st + dur,
+                    min(nxt_st, b_end),
+                    pseudo_chords,
+                    step_ticks=2,
+                    ceiling_pitch=mel_pitch,
+                    allow_let_ring=(len(segs) == 1),
+                )
+            )
+
+    return sorted(riff_evs, key=lambda e: e["start_tick"])
 
 
 def _emit_fingerpick_segment(
@@ -545,30 +1034,40 @@ def _emit_fingerpick_segment(
     is_bar_end: bool = False,
     tempo_tier: str = "ballad",
     melody_hint_pos: dict | None = None,
+    groove_style: str = "default",
+    allow_let_ring: bool = True,
 ) -> list[dict]:
-    """根据曲速档位 (ballad / mid / upbeat) 为单个和弦区间生成协调、不赶拍的地道民谣分解伴奏。"""
-    bass_s, shape = CHORD_VOICINGS[ch_name]
+    """根据曲速档位与原曲伴奏律动特征（切音/闷音/16分分解/柱式留白）生成协调自然的吉他伴奏。"""
+    voicing = get_chord_voicing(ch_name)
+    if voicing is None:
+        return []
+    bass_s, shape = voicing
 
-    def note_on(s: int) -> dict:
+    def note_on(s: int, palm_mute: bool = False) -> dict:
         actual_s = s if s in shape else bass_s
-        return {"string": actual_s, "fret": shape[actual_s], "let_ring": True}
+        d: dict = {"string": actual_s, "fret": shape[actual_s], "let_ring": allow_let_ring and not palm_mute}
+        if palm_mute:
+            d["palm_mute"] = True
+        return d
 
     pinch_12 = sorted([note_on(1), note_on(2)], key=lambda x: x["string"])
     if len({p["string"] for p in pinch_12}) < 2:
         pinch_12 = [note_on(1)]
 
-    pinch_123 = sorted({p["string"]: p for p in [note_on(1), note_on(2), note_on(3)]}.values(), key=lambda x: x["string"])
+    pinch_123 = sorted(
+        {p["string"]: p for p in [note_on(1), note_on(2), note_on(3)]}.values(),
+        key=lambda x: x["string"],
+    )
 
-    # 若前奏/间奏第 1 拍有舒适把位旋律音 (0~5品)，自然叠在根音上方形成带旋律色彩的前奏首拍，同时绝不打乱节奏网格
     lead_pinch: list[dict] | None = None
     if melody_hint_pos is not None:
         ms, mf = int(melody_hint_pos["string"]), int(melody_hint_pos["fret"])
         bf = shape[bass_s]
-        if ms < bass_s and mf <= 5 and _within_span([bf, mf], 4):
+        if ms < bass_s and mf <= 4 and _within_span([bf, mf], 4):
             lead_pinch = sorted(
                 [
-                    {"string": ms, "fret": mf, "let_ring": True},
-                    {"string": bass_s, "fret": bf, "let_ring": True},
+                    {"string": ms, "fret": mf, "let_ring": allow_let_ring},
+                    {"string": bass_s, "fret": bf, "let_ring": allow_let_ring},
                 ],
                 key=lambda x: x["string"],
             )
@@ -579,31 +1078,28 @@ def _emit_fingerpick_segment(
     if dur == 16:
         walk = BASS_WALK_TRANSITIONS.get((ch_name, next_bar_chord or "")) if is_bar_end else None
         first_bass = lead_pinch if lead_pinch is not None else [note_on(bass_s)]
-        first_br = 16 if len(first_bass) >= 2 else 0
 
         if style == "cue_breath":
-            # 前奏最后一小节进唱提示：前半小节稳拍引出，后半小节二分音符温暖柱式延音留出开口换气空间
             if tempo_tier == "upbeat":
                 seq = [
                     (0, 4, [note_on(bass_s)], "mf", 0),
-                    (4, 4, pinch_12, "mp", 16),
-                    (8, 8, _strum_positions(shape, bass_s, "full"), "mf", 38),
+                    (4, 4, pinch_12, "mp", 0),
+                    (8, 8, _strum_positions(shape, bass_s, "full", allow_let_ring), "mf", 220),
                 ]
             else:
                 seq = [
                     (0, 4, [note_on(bass_s)], "mf", 0),
                     (4, 2, [note_on(3)], "p", 0),
                     (6, 2, [note_on(2)], "mp", 0),
-                    (8, 8, _strum_positions(shape, bass_s, "full"), "mf", 38),
+                    (8, 8, _strum_positions(shape, bass_s, "full", allow_let_ring), "mf", 220),
                 ]
         elif style == "build_up":
-            # 主歌进副歌过渡推进小节：前半小节稳拍分解，后半小节渐强下扫铺垫
             if tempo_tier in ("upbeat", "mid"):
                 seq = [
                     (0, 4, [note_on(bass_s)], "mp", 0),
-                    (4, 4, pinch_12, "mp", 16),
-                    (8, 4, _strum_positions(shape, bass_s, "bass"), "mf", 22),
-                    (12, 4, _strum_positions(shape, bass_s, "full"), "f", 26),
+                    (4, 4, pinch_12, "mp", 0),
+                    (8, 4, _strum_positions(shape, bass_s, "bass", allow_let_ring), "mf", 72),
+                    (12, 4, _strum_positions(shape, bass_s, "full", allow_let_ring), "f", 84),
                 ]
             else:
                 seq = [
@@ -611,41 +1107,88 @@ def _emit_fingerpick_segment(
                     (2, 2, [note_on(3)], "p", 0),
                     (4, 2, [note_on(2)], "mp", 0),
                     (6, 2, [note_on(3)], "mp", 0),
-                    (8, 4, _strum_positions(shape, bass_s, "bass"), "mf", 22),
-                    (12, 2, _strum_positions(shape, bass_s, "full"), "f", 26),
-                    (14, 2, _strum_positions(shape, bass_s, "treble"), "mf", -18),
+                    (8, 4, _strum_positions(shape, bass_s, "bass", allow_let_ring), "mf", 72),
+                    (12, 2, _strum_positions(shape, bass_s, "full", allow_let_ring), "f", 84),
+                    (14, 2, _strum_positions(shape, bass_s, "treble", allow_let_ring), "mf", -56),
                 ]
+        elif groove_style == "percussive_chill":
+            # 原曲带鲜明木吉他右手拍弦切音(Slap x)：根 - 3 - 拍弦切音(x) - 抓弦 - 3 - 拍弦切音(x) - 抓弦
+            slap = _slap_mute_positions()
+            seq = [
+                (0, 3, first_bass, "mf", 0),
+                (3, 1, [note_on(3)], "p", 0),
+                (4, 2, slap, "mp", 0),
+                (6, 2, pinch_12, "mp", 0),
+                (8, 2, [note_on(bass_s)], "mp", 0),
+                (10, 2, [note_on(3)], "p", 0),
+                (12, 2, slap, "mp", 0),
+                (14, 2, [{"string": walk[0], "fret": walk[1], "let_ring": allow_let_ring}] if walk else pinch_12, "mp", 0),
+            ]
+        elif groove_style == "palm_mute_drive":
+            # 原曲为闷音八分律动推进：低音弦 {pm} 稳健脉冲点缀第 2/4 拍双音
+            seq = [
+                (0, 2, [note_on(bass_s, palm_mute=True)], "mf", 0),
+                (2, 2, [note_on(bass_s, palm_mute=True)], "p", 0),
+                (4, 2, pinch_12, "mf", 0),
+                (6, 2, [note_on(3, palm_mute=True)], "p", 0),
+                (8, 2, [note_on(bass_s, palm_mute=True)], "mp", 0),
+                (10, 2, [note_on(bass_s, palm_mute=True)], "p", 0),
+                (12, 2, pinch_12, "mf", 0),
+                (14, 2, [{"string": walk[0], "fret": walk[1], "let_ring": False, "palm_mute": True}] if walk else [note_on(3, palm_mute=True)], "p", 0),
+            ]
+        elif groove_style == "sixteenth_flow" and tempo_tier == "ballad":
+            # 慢歌密集 16 分细腻原声分解（根 - 4 - 3 - 2 - 1 - 2 - 3 - 2 ...）
+            s_mid = 4 if (4 in shape and bass_s > 4) else 3
+            seq = [
+                (0, 2, first_bass, "mf", 0),
+                (2, 1, [note_on(s_mid)], "p", 0),
+                (3, 1, [note_on(3)], "p", 0),
+                (4, 2, [note_on(2)], "mp", 0),
+                (6, 1, [note_on(3)], "p", 0),
+                (7, 1, [note_on(2)], "p", 0),
+                (8, 2, [note_on(1)], "mp", 0),
+                (10, 1, [note_on(3)], "p", 0),
+                (11, 1, [note_on(2)], "p", 0),
+                (12, 2, [note_on(3)], "mp", 0),
+                (14, 2, [{"string": walk[0], "fret": walk[1], "let_ring": allow_let_ring}] if walk else [note_on(2)], "mp" if walk else "p", 0),
+            ]
+        elif groove_style == "sustained_ballad" and style == "breathe":
+            # 钢琴/弦乐留白抒情歌开篇：温暖二分琶音留白呼吸
+            seq = [
+                (0, 6, sorted({p["string"]: p for p in [note_on(bass_s), note_on(3), note_on(2)]}.values(), key=lambda x: x["string"]), "mp", 180),
+                (6, 2, [note_on(3)], "p", 0),
+                (8, 6, pinch_12, "mp", 0),
+                (14, 2, [{"string": walk[0], "fret": walk[1], "let_ring": allow_let_ring}] if walk else [note_on(3)], "p", 0),
+            ]
         elif tempo_tier == "upbeat":
-            # 轻快中快板 (>= 106 BPM)：经典民谣“根音 - 抓弦”四分/附点律动，清爽不赶拍
             alt_bass_s = 4 if (bass_s in (5, 6) and 4 in shape) else bass_s
             last_beat_pos = (
-                [{"string": walk[0], "fret": walk[1], "let_ring": True}]
+                [{"string": walk[0], "fret": walk[1], "let_ring": allow_let_ring}]
                 if walk is not None
                 else pinch_123
             )
             if style == "breathe":
                 seq = [
-                    (0, 6, first_bass, "mf", first_br),
+                    (0, 6, first_bass, "mf", 0),
                     (6, 2, [note_on(3)], "p", 0),
-                    (8, 4, pinch_12, "mp", 16 if len(pinch_12) >= 2 else 0),
-                    (12, 4, last_beat_pos, "mp" if walk else "p", 0 if walk else 16),
+                    (8, 4, pinch_12, "mp", 0),
+                    (12, 4, last_beat_pos, "mp" if walk else "p", 0),
                 ]
             else:
                 seq = [
-                    (0, 4, first_bass, "mf", first_br),
-                    (4, 4, pinch_123, "mp", 18),
+                    (0, 4, first_bass, "mf", 0),
+                    (4, 4, pinch_123, "mp", 0),
                     (8, 4, [note_on(alt_bass_s)], "mp", 0),
-                    (12, 4, last_beat_pos, "mp", 0 if walk else 18),
+                    (12, 4, last_beat_pos, "mp", 0),
                 ]
         elif tempo_tier == "mid":
-            # 中速叙事 (86 ~ 106 BPM)：第 1 拍用四分音符扎稳根音留出呼吸感，拒绝机械连弹 8 个八分音符
-            end_pos = [{"string": walk[0], "fret": walk[1], "let_ring": True}] if walk else [note_on(2)]
+            end_pos = [{"string": walk[0], "fret": walk[1], "let_ring": allow_let_ring}] if walk else [note_on(2)]
             if style == "breathe":
                 seq = [
-                    (0, 4, first_bass, "mf", first_br),
+                    (0, 4, first_bass, "mf", 0),
                     (4, 2, [note_on(3)], "p", 0),
                     (6, 2, [note_on(2)], "mp", 0),
-                    (8, 4, pinch_12, "mp", 15 if len(pinch_12) >= 2 else 0),
+                    (8, 4, pinch_12, "mp", 0),
                     (12, 2, [note_on(3)], "p", 0),
                     (14, 2, end_pos, "mp" if walk else "p", 0),
                 ]
@@ -653,28 +1196,31 @@ def _emit_fingerpick_segment(
                 head_pos = (
                     lead_pinch
                     if lead_pinch is not None
-                    else (sorted([note_on(bass_s), note_on(2)], key=lambda x: x["string"]) if (style == "phrase_head" and bass_s > 2) else [note_on(bass_s)])
+                    else (
+                        sorted([note_on(bass_s), note_on(2)], key=lambda x: x["string"])
+                        if (style == "phrase_head" and bass_s > 2)
+                        else [note_on(bass_s)]
+                    )
                 )
                 seq = [
-                    (0, 4, head_pos, "mf", 16 if len(head_pos) >= 2 else 0),
+                    (0, 4, head_pos, "mf", 0),
                     (4, 2, [note_on(3)], "p", 0),
                     (6, 2, [note_on(2)], "mp", 0),
                     (8, 2, [note_on(1)], "mp", 0),
                     (10, 2, [note_on(3)], "p", 0),
                     (12, 2, [note_on(2)], "mp", 0),
-                    (14, 2, [{"string": walk[0], "fret": walk[1], "let_ring": True}] if walk else [note_on(3)], "mp" if walk else "p", 0),
+                    (14, 2, [{"string": walk[0], "fret": walk[1], "let_ring": allow_let_ring}] if walk else [note_on(3)], "mp" if walk else "p", 0),
                 ]
         else:
-            # 慢板抒情 (< 86 BPM，如 59~75 BPM 抒情慢歌)：从容细腻的抓弦呼吸型与经典 53231323 分解
             if style == "breathe":
                 seq = [
-                    (0, 2, first_bass, "mf", first_br),
+                    (0, 2, first_bass, "mf", 0),
                     (2, 2, [note_on(3)], "p", 0),
-                    (4, 4, pinch_12, "mp", 14 if len(pinch_12) >= 2 else 0),
+                    (4, 4, pinch_12, "mp", 0),
                     (8, 2, [note_on(3)], "p", 0),
                     (10, 2, [note_on(2)], "mp", 0),
                     (12, 2, [note_on(3)], "p", 0),
-                    (14, 2, [{"string": walk[0], "fret": walk[1], "let_ring": True}] if walk else [note_on(2)], "mp" if walk else "p", 0),
+                    (14, 2, [{"string": walk[0], "fret": walk[1], "let_ring": allow_let_ring}] if walk else [note_on(2)], "mp" if walk else "p", 0),
                 ]
             else:
                 first_pos = (
@@ -687,17 +1233,18 @@ def _emit_fingerpick_segment(
                     )
                 )
                 seq = [
-                    (0, 2, first_pos, "mf", 16 if len(first_pos) >= 2 else 0),
+                    (0, 2, first_pos, "mf", 0),
                     (2, 2, [note_on(3)], "p", 0),
                     (4, 2, [note_on(2)], "mp", 0),
                     (6, 2, [note_on(3)], "p", 0),
                     (8, 2, [note_on(1)], "mp", 0),
                     (10, 2, [note_on(3)], "p", 0),
                     (12, 2, [note_on(2)], "mp", 0),
-                    (14, 2, [{"string": walk[0], "fret": walk[1], "let_ring": True}] if walk else [note_on(3)], "mp" if walk else "p", 0),
+                    (14, 2, [{"string": walk[0], "fret": walk[1], "let_ring": allow_let_ring}] if walk else [note_on(3)], "mp" if walk else "p", 0),
                 ]
 
         for rel_t, d_t, pos, dyn, br in seq:
+            b_type = "ad" if br >= 160 else ("bu" if br < 0 else ("bd" if br > 0 else None))
             events.append(
                 {
                     "start_tick": st + rel_t,
@@ -705,7 +1252,7 @@ def _emit_fingerpick_segment(
                     "positions": pos,
                     "dynamics": dyn,
                     "brush_ticks": abs(br),
-                    "brush_type": "bu" if br < 0 else ("bd" if br > 0 else None),
+                    "brush_type": b_type,
                 }
             )
         return events
@@ -715,8 +1262,8 @@ def _emit_fingerpick_segment(
         if tempo_tier == "upbeat":
             seq_34 = [
                 (0, 4, [note_on(bass_s)], "mf", 0),
-                (4, 4, pinch_123, "mp", 18),
-                (8, 4, pinch_123, "p", 18),
+                (4, 4, pinch_123, "mp", 0),
+                (8, 4, pinch_123, "p", 0),
             ]
         else:
             seq_34 = [
@@ -728,37 +1275,64 @@ def _emit_fingerpick_segment(
                 (10, 2, [note_on(3)], "p", 0),
             ]
         for rel_t, d_t, pos, dyn, br in seq_34:
-            events.append({"start_tick": st + rel_t, "dur_ticks": d_t, "positions": pos, "dynamics": dyn, "brush_ticks": br, "brush_type": "bd" if br > 0 else None})
+            events.append(
+                {
+                    "start_tick": st + rel_t,
+                    "dur_ticks": d_t,
+                    "positions": pos,
+                    "dynamics": dyn,
+                    "brush_ticks": br,
+                    "brush_type": "bd" if br > 0 else None,
+                }
+            )
         return events
 
-    # 3) 半小节和弦 (8 ticks，一节两和弦：根据曲速留出充裕左手换和弦空间)
+    # 3) 半小节和弦或 2/4 呼吸扩展小节 (8 ticks)
     if dur == 8:
         if tempo_tier == "upbeat":
             half_seq = [
                 (0, 4, [note_on(bass_s)], "mf", 0),
-                (4, 4, pinch_123, "mp", 18),
+                (4, 4, pinch_123, "mp", 0),
             ]
         elif tempo_tier == "mid":
             half_seq = [
                 (0, 4, [note_on(bass_s)], "mf", 0),
                 (4, 2, [note_on(3)], "p", 0),
-                (6, 2, pinch_12, "mp", 14 if len(pinch_12) >= 2 else 0),
+                (6, 2, pinch_12, "mp", 0),
             ]
         else:
             half_seq = [
                 (0, 2, [note_on(bass_s)], "mf", 0),
                 (2, 2, [note_on(3)], "p", 0),
-                (4, 2, pinch_12 if style == "breathe" else [note_on(1)], "mp", 14 if (style == "breathe" and len(pinch_12) >= 2) else 0),
+                (4, 2, pinch_12 if style == "breathe" else [note_on(1)], "mp", 0),
                 (6, 2, [note_on(3)] if style == "breathe" else [note_on(2)], "p", 0),
             ]
         for rel_t, d_t, pos, dyn, br in half_seq:
-            events.append({"start_tick": st + rel_t, "dur_ticks": d_t, "positions": pos, "dynamics": dyn, "brush_ticks": br, "brush_type": "bd" if br > 0 else None})
+            events.append(
+                {
+                    "start_tick": st + rel_t,
+                    "dur_ticks": d_t,
+                    "positions": pos,
+                    "dynamics": dyn,
+                    "brush_ticks": br,
+                    "brush_type": "bd" if br > 0 else None,
+                }
+            )
         return events
 
-    # 4) 其它短区间（如 4 ticks 一拍过门和弦）：中快歌直接弹一个干净四分双音，绝不硬塞碎八分
+    # 4) 短过门和弦 (如 4 ticks 一拍顺阶低音连接 C -> G/B -> Am)
     if dur == 4 and tempo_tier in ("mid", "upbeat"):
         pos = sorted([note_on(bass_s), note_on(2)], key=lambda x: x["string"]) if bass_s > 2 else [note_on(bass_s)]
-        return [{"start_tick": st, "dur_ticks": 4, "positions": pos, "dynamics": "mf", "brush_ticks": 15 if len(pos) >= 2 else 0, "brush_type": "bd" if len(pos) >= 2 else None}]
+        return [
+            {
+                "start_tick": st,
+                "dur_ticks": 4,
+                "positions": pos,
+                "dynamics": "mf",
+                "brush_ticks": 0,
+                "brush_type": None,
+            }
+        ]
 
     t_cur = 0
     step_strings = [bass_s, 3, 2, 1, 3, 2]
@@ -766,11 +1340,11 @@ def _emit_fingerpick_segment(
     while t_cur + 2 <= dur:
         if idx == 0 and dur >= 4 and bass_s > 2:
             pos = sorted([note_on(bass_s), note_on(2)], key=lambda x: x["string"])
-            dyn, br = "mf", 15
+            dyn = "mf"
         else:
             pos = [note_on(step_strings[idx % len(step_strings)])]
-            dyn, br = ("mf" if idx == 0 else "p"), 0
-        events.append({"start_tick": st + t_cur, "dur_ticks": 2, "positions": pos, "dynamics": dyn, "brush_ticks": br, "brush_type": "bd" if br > 0 else None})
+            dyn = "mf" if idx == 0 else "p"
+        events.append({"start_tick": st + t_cur, "dur_ticks": 2, "positions": pos, "dynamics": dyn, "brush_ticks": 0})
         t_cur += 2
         idx += 1
     if t_cur < dur:
@@ -778,42 +1352,60 @@ def _emit_fingerpick_segment(
     return events
 
 
-def _emit_strum_segment(st: int, dur: int, ch_name: str, tempo_tier: str = "ballad") -> list[dict]:
-    """根据曲速档位生成协调自然的副歌民谣扫弦节奏型。"""
-    bass_s, shape = CHORD_VOICINGS[ch_name]
-    bass_pos = _strum_positions(shape, bass_s, "bass")
-    full_pos = _strum_positions(shape, bass_s, "full")
-    treb_pos = _strum_positions(shape, bass_s, "treble")
+def _emit_strum_segment(
+    st: int,
+    dur: int,
+    ch_name: str,
+    tempo_tier: str = "ballad",
+    groove_style: str = "default",
+    allow_let_ring: bool = True,
+) -> list[dict]:
+    """根据曲速档位与原曲切音特征生成物理扫弦时值（960 TPQN 尺度：bd 72~88 / bu 52~64）自然真实的副歌民谣扫弦。"""
+    voicing = get_chord_voicing(ch_name)
+    if voicing is None:
+        return []
+    bass_s, shape = voicing
+    bass_pos = _strum_positions(shape, bass_s, "bass", allow_let_ring)
+    full_pos = _strum_positions(shape, bass_s, "full", allow_let_ring)
+    treb_pos = _strum_positions(shape, bass_s, "treble", allow_let_ring)
 
     if dur == 16:
-        if tempo_tier == "upbeat":
-            # 轻快中快板 (>= 106 BPM)：清爽稳健四分推进扫弦 ↓  ↓  ↓  ↓↑ (4 + 4 + 4 + 2 + 2)
+        if groove_style == "percussive_chill":
+            # 切音民谣扫弦：↓  ✕↑  (空)↑✕↑
+            slap = _slap_mute_positions()
             pattern = [
-                (0, 4, bass_pos, "f", "bd", 20),
-                (4, 4, full_pos, "mf", "bd", 24),
-                (8, 4, bass_pos, "mf", "bd", 20),
-                (12, 2, full_pos, "mf", "bd", 24),
-                (14, 2, treb_pos, "p", "bu", 16),
+                (0, 4, bass_pos, "f", "bd", 72),
+                (4, 2, slap, "mf", None, 0),
+                (6, 4, treb_pos, "mp", "bu", 54),
+                (10, 2, treb_pos, "mf", "bu", 54),
+                (12, 2, slap, "mf", None, 0),
+                (14, 2, treb_pos, "p", "bu", 50),
+            ]
+        elif tempo_tier == "upbeat":
+            pattern = [
+                (0, 4, bass_pos, "f", "bd", 72),
+                (4, 4, full_pos, "mf", "bd", 82),
+                (8, 4, bass_pos, "mf", "bd", 72),
+                (12, 2, full_pos, "mf", "bd", 82),
+                (14, 2, treb_pos, "p", "bu", 54),
             ]
         elif tempo_tier == "mid":
-            # 中速叙事 (86 ~ 106 BPM)：舒展民谣扫弦 ↓  ↓↑  ↓  ↓↑ (4 + 2 + 2 + 4 + 2 + 2)，正拍清晰不慌乱
             pattern = [
-                (0, 4, bass_pos, "f", "bd", 20),
-                (4, 2, full_pos, "mf", "bd", 24),
-                (6, 2, treb_pos, "mp", "bu", 16),
-                (8, 4, bass_pos, "mf", "bd", 20),
-                (12, 2, full_pos, "mf", "bd", 24),
-                (14, 2, treb_pos, "p", "bu", 16),
+                (0, 4, bass_pos, "f", "bd", 72),
+                (4, 2, full_pos, "mf", "bd", 84),
+                (6, 2, treb_pos, "mp", "bu", 56),
+                (8, 4, bass_pos, "mf", "bd", 72),
+                (12, 2, full_pos, "mf", "bd", 84),
+                (14, 2, treb_pos, "p", "bu", 54),
             ]
         else:
-            # 慢板抒情 (< 86 BPM)：经典慢歌切分扫弦 ↓  ↓↑ (空)↑↓↑ (4 + 2 + 4 + 2 + 2 + 2)
             pattern = [
-                (0, 4, bass_pos, "f", "bd", 20),
-                (4, 2, full_pos, "mf", "bd", 26),
-                (6, 4, treb_pos, "mp", "bu", 18),
-                (10, 2, treb_pos, "mf", "bu", 18),
-                (12, 2, full_pos, "mf", "bd", 24),
-                (14, 2, treb_pos, "p", "bu", 16),
+                (0, 4, bass_pos, "f", "bd", 74),
+                (4, 2, full_pos, "mf", "bd", 88),
+                (6, 4, treb_pos, "mp", "bu", 58),
+                (10, 2, treb_pos, "mf", "bu", 58),
+                (12, 2, full_pos, "mf", "bd", 84),
+                (14, 2, treb_pos, "p", "bu", 52),
             ]
         return [
             {
@@ -830,14 +1422,14 @@ def _emit_strum_segment(st: int, dur: int, ch_name: str, tempo_tier: str = "ball
     if dur == 8:
         if tempo_tier == "upbeat":
             pattern_half = [
-                (0, 4, bass_pos, "f", "bd", 20),
-                (4, 4, full_pos, "mf", "bd", 24),
+                (0, 4, bass_pos, "f", "bd", 72),
+                (4, 4, full_pos, "mf", "bd", 82),
             ]
         else:
             pattern_half = [
-                (0, 4, bass_pos, "f", "bd", 20),
-                (4, 2, full_pos, "mf", "bd", 24),
-                (6, 2, treb_pos, "mp", "bu", 16),
+                (0, 4, bass_pos, "f", "bd", 72),
+                (4, 2, full_pos, "mf", "bd", 84),
+                (6, 2, treb_pos, "mp", "bu", 54),
             ]
         return [
             {
@@ -853,17 +1445,19 @@ def _emit_strum_segment(st: int, dur: int, ch_name: str, tempo_tier: str = "ball
 
     if dur == 12:
         pattern_34 = [
-            (0, 4, bass_pos, "f", "bd", 20),
-            (4, 4 if tempo_tier == "upbeat" else 2, full_pos, "mf", "bd", 24),
+            (0, 4, bass_pos, "f", "bd", 72),
+            (4, 4 if tempo_tier == "upbeat" else 2, full_pos, "mf", "bd", 84),
         ]
         if tempo_tier == "upbeat":
-            pattern_34.append((8, 4, full_pos, "mp", "bd", 22))
+            pattern_34.append((8, 4, full_pos, "mp", "bd", 78))
         else:
-            pattern_34.extend([
-                (6, 2, treb_pos, "mp", "bu", 16),
-                (8, 2, full_pos, "mf", "bd", 22),
-                (10, 2, treb_pos, "p", "bu", 16),
-            ])
+            pattern_34.extend(
+                [
+                    (6, 2, treb_pos, "mp", "bu", 54),
+                    (8, 2, full_pos, "mf", "bd", 80),
+                    (10, 2, treb_pos, "p", "bu", 52),
+                ]
+            )
         return [
             {
                 "start_tick": st + rel,
@@ -883,7 +1477,7 @@ def _emit_strum_segment(st: int, dur: int, ch_name: str, tempo_tier: str = "ball
             "positions": full_pos,
             "dynamics": "mf",
             "brush_type": "bd",
-            "brush_ticks": 22,
+            "brush_ticks": 80,
         }
     ]
 
@@ -897,20 +1491,29 @@ def build_singing_practice_track(
     bpm: float = 76.0,
     allow_strum: bool = True,
     max_span: int = 4,
+    bar_specs: list[dict] | None = None,
+    groove_style: str = "default",
+    modulation_bar: int | None = None,
+    modulation_semitones: int = 0,
 ) -> tuple[list[dict], dict[int, tuple[str, str]]]:
-    """构建曲速协调、律动统一的日常【吉他弹唱谱】。"""
+    """构建贴合原曲前奏 Riff 与伴奏织体律动的【吉他弹唱谱】。"""
     tier = _tempo_tier(bpm)
+    specs = bar_specs or [
+        {"bar_idx": i, "start_tick": i * ticks_per_bar, "end_tick": (i + 1) * ticks_per_bar, "dur_ticks": ticks_per_bar}
+        for i in range(num_bars)
+    ]
     events: list[dict] = []
     section_markers: dict[int, tuple[str, str]] = {}
 
-    # 提取前奏/间奏每小节强拍处的代表性低把位旋律音，只在不破坏稳定伴奏律动的前提下作为首拍点缀，
-    # 彻底消除 Basic Pitch 碎切分休止符造成的“前奏忽快忽慢不协调”问题
+    # 按小节归组完整的前奏/间奏器乐 Riff 事件（当某前奏/间奏小节识别出 >= 2 个引子音符时，完整保留原曲旋律记忆点！）
+    hooks_by_bar: dict[int, list[dict]] = {}
     bar_lead_hint: dict[int, dict] = {}
     for ev in intro_hook_events:
         st_ev = int(ev["start_tick"])
-        b_idx = st_ev // ticks_per_bar
-        if 0 <= b_idx < num_bars and b_idx not in bar_lead_hint and (st_ev % ticks_per_bar) <= 2:
-            if ev.get("positions"):
+        b_idx = _bar_index_for_tick(specs, st_ev)
+        if 0 <= b_idx < num_bars:
+            hooks_by_bar.setdefault(b_idx, []).append(ev)
+            if b_idx not in bar_lead_hint and (st_ev - specs[b_idx]["start_tick"]) <= 2 and ev.get("positions"):
                 bar_lead_hint[b_idx] = ev["positions"][0]
 
     prev_sec = None
@@ -919,8 +1522,9 @@ def build_singing_practice_track(
     is_current_first_verse = False
 
     for b in range(num_bars):
-        b_start = b * ticks_per_bar
-        b_end = (b + 1) * ticks_per_bar
+        b_start = specs[b]["start_tick"]
+        b_end = specs[b]["end_tick"]
+        bar_dur = b_end - b_start
         sec = sections[b] if b < len(sections) else "VERSE"
 
         if sec != prev_sec:
@@ -932,7 +1536,13 @@ def build_singing_practice_track(
                 if sec == "CHORUS" and not allow_strum:
                     section_markers[b] = ("副歌", "饱满分解推进")
                 elif sec == "VERSE":
-                    if tier == "upbeat":
+                    if groove_style == "percussive_chill":
+                        sub_txt = "民谣拍弦切音分解"
+                    elif groove_style == "palm_mute_drive":
+                        sub_txt = "闷音八分律动"
+                    elif groove_style == "sixteenth_flow" and tier == "ballad":
+                        sub_txt = "16分细腻原声分解"
+                    elif tier == "upbeat":
                         sub_txt = "轻快根音抓弦"
                     elif tier == "mid":
                         sub_txt = "稳拍留白分解"
@@ -945,37 +1555,74 @@ def build_singing_practice_track(
         else:
             sec_local_idx += 1
 
+        if modulation_bar is not None and b == modulation_bar and modulation_semitones > 0:
+            section_markers[b] = ("转调副歌", f"原曲升 {modulation_semitones} 半音")
+
         segs = _bar_chord_segments(shaped_chords, b_start, b_end)
         if not segs:
             continue
 
+        # 小节内包含多个不同和弦时关闭跨拍持续 Let Ring，防止前半小节低音弦串入后半小节新和弦造成浑浊打架
+        single_chord_bar = len(segs) == 1
         next_sec = sections[b + 1] if (b + 1) < len(sections) else None
         next_bar_ch = _chord_at_tick(shaped_chords, b_end) if (b + 1) < num_bars else None
 
-        # 全曲最后一小节：温暖全音符慢琶音收束和弦
+        # 全曲最后一小节：物理尺度真实的温暖慢速琶音收束和弦 ({ad 240})
         if b == num_bars - 1 and num_bars >= 6:
             last_ch = segs[0][2]
-            bass_s, shape = CHORD_VOICINGS[last_ch]
-            events.append(
-                {
-                    "start_tick": b_start,
-                    "dur_ticks": ticks_per_bar,
-                    "positions": _strum_positions(shape, bass_s, "full"),
-                    "dynamics": "mf",
-                    "brush_type": "bd",
-                    "brush_ticks": 48,
-                }
-            )
-            continue
-
-        # 1) 前奏 / 间奏：保持与全曲完全协调统一的稳定分解脉冲，进唱前最后一小节给二分音符换气提示和弦
-        if sec in ("INTRO", "INTERLUDE"):
-            if next_sec in ("VERSE", "CHORUS") and len(segs) == 1 and (segs[0][1] - segs[0][0]) == 16:
-                events.extend(
-                    _emit_fingerpick_segment(
-                        b_start, 16, segs[0][2], next_bar_ch, style="cue_breath", tempo_tier=tier
-                    )
+            voicing_last = get_chord_voicing(last_ch)
+            if voicing_last is not None:
+                bass_s, shape = voicing_last
+                events.append(
+                    {
+                        "start_tick": b_start,
+                        "dur_ticks": bar_dur,
+                        "positions": _strum_positions(shape, bass_s, "full", True),
+                        "dynamics": "mf",
+                        "brush_type": "ad",
+                        "brush_ticks": 240,
+                    }
                 )
+                continue
+
+        # 1) 前奏 / 间奏：有真实器乐引子 Riff (>=2 音) 时完整编排原曲双声部引子；进唱前最后半小节留出呼吸提示
+        if sec in ("INTRO", "INTERLUDE"):
+            bar_hooks = hooks_by_bar.get(b, [])
+            is_vocal_entry_cue = next_sec in ("VERSE", "CHORUS") and single_chord_bar and bar_dur == 16
+            if len(bar_hooks) >= 2 and not is_vocal_entry_cue:
+                events.extend(_render_intro_riff_bar(b_start, b_end, segs, bar_hooks, max_span=max_span))
+                continue
+            if is_vocal_entry_cue:
+                if len(bar_hooks) >= 2:
+                    # 前半小节保留前奏尾句旋律，后半小节温暖琶音提示开口进唱
+                    first_half_hooks = [h for h in bar_hooks if int(h["start_tick"]) < b_start + 8]
+                    if first_half_hooks:
+                        events.extend(
+                            _render_intro_riff_bar(
+                                b_start, b_start + 8, [(b_start, b_start + 8, segs[0][2])], first_half_hooks, max_span=max_span
+                            )
+                        )
+                    else:
+                        events.extend(
+                            _emit_fingerpick_segment(b_start, 8, segs[0][2], None, style="breathe", tempo_tier=tier)
+                        )
+                    bass_s, shape = get_chord_voicing(segs[0][2])  # type: ignore[misc]
+                    events.append(
+                        {
+                            "start_tick": b_start + 8,
+                            "dur_ticks": 8,
+                            "positions": _strum_positions(shape, bass_s, "full", True),
+                            "dynamics": "mf",
+                            "brush_type": "ad",
+                            "brush_ticks": 210,
+                        }
+                    )
+                else:
+                    events.extend(
+                        _emit_fingerpick_segment(
+                            b_start, 16, segs[0][2], next_bar_ch, style="cue_breath", tempo_tier=tier
+                        )
+                    )
                 continue
 
             for idx_seg, (s0, s1, cn) in enumerate(segs):
@@ -990,14 +1637,25 @@ def build_singing_practice_track(
                         is_bar_end=is_last,
                         tempo_tier=tier,
                         melody_hint_pos=bar_lead_hint.get(b) if idx_seg == 0 else None,
+                        groove_style=groove_style,
+                        allow_let_ring=(single_chord_bar or idx_seg == len(segs) - 1),
                     )
                 )
             continue
 
-        # 2) 副歌：曲速自适应民谣扫弦
+        # 2) 副歌：曲速与原曲切音特征自适应的民谣扫弦
         if sec == "CHORUS" and allow_strum:
-            for s0, s1, cn in segs:
-                events.extend(_emit_strum_segment(s0, s1 - s0, cn, tempo_tier=tier))
+            for idx_seg, (s0, s1, cn) in enumerate(segs):
+                events.extend(
+                    _emit_strum_segment(
+                        s0,
+                        s1 - s0,
+                        cn,
+                        tempo_tier=tier,
+                        groove_style=groove_style,
+                        allow_let_ring=(single_chord_bar or idx_seg == len(segs) - 1),
+                    )
+                )
             continue
 
         # 3) 主歌 / 尾奏 / 纯分解副歌
@@ -1007,7 +1665,7 @@ def build_singing_practice_track(
             is_last_seg = idx_seg == len(segs) - 1
             is_phrase_end = is_last_seg and ((sec_local_idx % 2 == 1) or next_sec != sec)
 
-            if is_pre_chorus_build and len(segs) == 1 and seg_dur == 16:
+            if is_pre_chorus_build and single_chord_bar and seg_dur == 16:
                 style = "build_up"
             elif sec == "OUTRO" or (sec == "VERSE" and is_current_first_verse and sec_local_idx < 8 and (sec_local_idx % 2 == 0)):
                 style = "breathe"
@@ -1025,6 +1683,8 @@ def build_singing_practice_track(
                     style=style,
                     is_bar_end=is_phrase_end,
                     tempo_tier=tier,
+                    groove_style=groove_style if sec == "VERSE" else "default",
+                    allow_let_ring=(single_chord_bar or is_last_seg),
                 )
             )
 
@@ -1039,14 +1699,21 @@ def enrich_melody_with_chord_tones(
     ticks_per_bar: int,
     max_span: int = 4,
     bar_offset_ticks: int = 0,
+    total_end_tick: int | None = None,
 ) -> list[dict]:
-    """将单音旋律升级为【指弹合奏（旋律 + 强拍和弦根音/内音 + 空白拍分解伴奏填充）】。"""
+    """将单音旋律升级为【双声部延音指弹合奏】：
+    - 避免小二度半音伴奏碰撞
+    - 伴奏填充音严格低于当前旋律音区（绝不抢弹 1 弦盖过主旋律）
+    - 利用同和弦内的低音弦连音保持（tied_hold -> -.string）实现低音长延音且换和弦零串音
+    """
     win_start = bar_offset_ticks
-    win_end = bar_offset_ticks + num_bars * ticks_per_bar
+    win_end = total_end_tick if total_end_tick is not None else (bar_offset_ticks + num_bars * ticks_per_bar)
     half_bar = max(2, ticks_per_bar // 2)
     chord_start_ticks = {int(c["start_tick"]) for c in shaped_chords}
 
     enriched_melody: list[dict] = []
+    active_bass_hold: tuple[int, int, str] | None = None  # (string, fret, chord_name)
+
     for ev in melody_events:
         st = int(ev["start_tick"])
         if st < win_start or st >= win_end:
@@ -1054,26 +1721,40 @@ def enrich_melody_with_chord_tones(
         dur = min(int(ev["dur_ticks"]), win_end - st)
         pos_list = [dict(p) for p in ev["positions"]]
         ch_name = _chord_at_tick(shaped_chords, st)
+        voicing = get_chord_voicing(ch_name or "")
 
         is_accent = ((st - win_start) % ticks_per_bar == 0) or ((st - win_start) % half_bar == 0) or (st in chord_start_ticks)
-        if is_accent and ch_name and ch_name in CHORD_VOICINGS and len(pos_list) == 1:
+        if is_accent and voicing is not None and len(pos_list) == 1:
             mel_s = int(pos_list[0]["string"])
             mel_f = int(pos_list[0]["fret"])
             mel_pitch = STANDARD_STRING_MIDI[mel_s] + mel_f
-            bass_s, shape = CHORD_VOICINGS[ch_name]
+            bass_s, shape = voicing
 
             is_strong_downbeat = ((st - win_start) % ticks_per_bar == 0) or (st in chord_start_ticks)
-            chosen: list[dict] = [{"string": mel_s, "fret": mel_f, "let_ring": is_strong_downbeat}]
+            chosen: list[dict] = [
+                {
+                    "string": mel_s,
+                    "fret": mel_f,
+                    "let_ring": False,
+                    **(
+                        {"hammer_pull": True}
+                        if pos_list[0].get("hammer_pull")
+                        else ({"slide": True} if pos_list[0].get("slide") else {})
+                    ),
+                }
+            ]
             used_frets = [mel_f]
+            new_bass_hold: tuple[int, int, str] | None = None
 
             bass_candidates = [bass_s] + [s for s in (6, 5, 4) if s != bass_s and s in shape]
             for bs in bass_candidates:
                 if bs > mel_s and bs in shape:
                     bf = shape[bs]
                     b_pitch = STANDARD_STRING_MIDI[bs] + bf
-                    if b_pitch < mel_pitch and _within_span(used_frets + [bf], max_span):
-                        chosen.append({"string": bs, "fret": bf, "let_ring": True})
+                    if b_pitch < mel_pitch - 2 and _within_span(used_frets + [bf], max_span):
+                        chosen.append({"string": bs, "fret": bf, "let_ring": False})
                         used_frets.append(bf)
+                        new_bass_hold = (bs, bf, ch_name or "")
                         break
 
             max_extra_inner = 2 if is_strong_downbeat else 1
@@ -1086,28 +1767,42 @@ def enrich_melody_with_chord_tones(
                 if ins in shape:
                     inf = shape[ins]
                     in_pitch = STANDARD_STRING_MIDI[ins] + inf
-                    if in_pitch < mel_pitch and _within_span(used_frets + [inf], max_span):
-                        chosen.append({"string": ins, "fret": inf, "let_ring": True})
+                    # 防止非和弦倚音与下方伴奏内音形成刺耳小二度(1半音)碰撞
+                    if in_pitch <= mel_pitch - 2 and (mel_pitch - in_pitch) % 12 != 1 and _within_span(used_frets + [inf], max_span):
+                        chosen.append({"string": ins, "fret": inf, "let_ring": False})
                         used_frets.append(inf)
                         added_inner += 1
 
             chosen.sort(key=lambda x: x["string"])
             pos_list = chosen
+            active_bass_hold = new_bass_hold
+        else:
+            # 非强拍单音旋律运动时，若仍处于同一和弦内且低音弦未被占用，通过连音线延续低音根音共鸣（换和弦立即自动断止）
+            if (
+                active_bass_hold is not None
+                and ch_name == active_bass_hold[2]
+                and all(int(p["string"]) != active_bass_hold[0] for p in pos_list)
+            ):
+                pos_list.append({"string": active_bass_hold[0], "fret": active_bass_hold[1], "tied_hold": True})
+                pos_list.sort(key=lambda x: x["string"])
+            else:
+                active_bass_hold = None
 
         is_bar_downbeat = ((st - win_start) % ticks_per_bar == 0)
-        if is_bar_downbeat and len(pos_list) >= 3:
+        real_attack_cnt = sum(1 for p in pos_list if not p.get("tied_hold"))
+        if is_bar_downbeat and real_attack_cnt >= 3:
             dyn_mark = "f"
         elif is_accent or dur >= 4:
             dyn_mark = "mf"
         else:
             dyn_mark = "mp"
 
-        if len(pos_list) >= 4:
-            brush = 34
-        elif len(pos_list) == 3:
-            brush = 26
-        elif len(pos_list) == 2 and is_accent:
-            brush = 16
+        if real_attack_cnt >= 4:
+            brush = 84
+        elif real_attack_cnt == 3:
+            brush = 72
+        elif real_attack_cnt == 2 and is_accent:
+            brush = 56
         else:
             brush = 0
 
@@ -1124,15 +1819,28 @@ def enrich_melody_with_chord_tones(
 
     filled_events: list[dict] = []
     cursor = win_start
-    for ev in sorted(enriched_melody, key=lambda e: e["start_tick"]):
+    prev_mel_pitch = 72
+    for idx_m, ev in enumerate(sorted(enriched_melody, key=lambda e: e["start_tick"])):
         st = ev["start_tick"]
+        mel_atoms = [p for p in ev["positions"] if not p.get("tied_hold")]
+        cur_mel_pitch = (
+            max(STANDARD_STRING_MIDI[int(p["string"])] + int(p["fret"]) for p in mel_atoms)
+            if mel_atoms
+            else prev_mel_pitch
+        )
         if st - cursor >= 4:
-            filled_events.extend(_generate_arpeggio_fill(cursor, st, shaped_chords, step_ticks=2))
+            ceil_p = min(prev_mel_pitch, cur_mel_pitch)
+            filled_events.extend(
+                _generate_arpeggio_fill(cursor, st, shaped_chords, step_ticks=2, ceiling_pitch=ceil_p)
+            )
         filled_events.append(ev)
         cursor = st + ev["dur_ticks"]
+        prev_mel_pitch = cur_mel_pitch
 
     if win_end - cursor >= 4:
-        filled_events.extend(_generate_arpeggio_fill(cursor, win_end, shaped_chords, step_ticks=2))
+        filled_events.extend(
+            _generate_arpeggio_fill(cursor, win_end, shaped_chords, step_ticks=2, ceiling_pitch=prev_mel_pitch)
+        )
 
     filled_events.sort(key=lambda e: e["start_tick"])
     return filled_events
@@ -1143,43 +1851,54 @@ def _generate_arpeggio_fill(
     end_tick: int,
     shaped_chords: list[dict],
     step_ticks: int = 2,
+    ceiling_pitch: int = 76,
+    allow_let_ring: bool = True,
 ) -> list[dict]:
-    """在旋律空白拍区间按当前和弦生成分解和弦过渡填充。"""
+    """在旋律空白拍生成过渡分解填充，严格限制填充音高低于前后主旋律音区，杜绝伴奏抢弹 1 弦反客为主。"""
     events: list[dict] = []
     t = start_tick
     step_idx = 0
     while t + step_ticks <= end_tick:
         ch_name = _chord_at_tick(shaped_chords, t)
-        if ch_name and ch_name in CHORD_VOICINGS:
-            bass_s, shape = CHORD_VOICINGS[ch_name]
-            pattern_strings = [bass_s, 3, 2, 3, 1, 3, 2, 3]
+        voicing = get_chord_voicing(ch_name or "")
+        if voicing is not None:
+            bass_s, shape = voicing
+            # 筛选严格低于主旋律音高至少大二度(2半音)的可用伴奏弦
+            allowed_inner = [
+                s
+                for s in (3, 2, 4, 1, 5)
+                if s in shape and s != bass_s and (STANDARD_STRING_MIDI[s] + shape[s]) <= (ceiling_pitch - 2)
+            ]
+            if not allowed_inner:
+                allowed_inner = [s for s in (4, 3, 5) if s in shape and s != bass_s] or [bass_s]
+
+            cycle = [bass_s] + [allowed_inner[i % len(allowed_inner)] for i in range(7)]
             bar_pos = (t % 16) // 2
             if step_idx == 0 or (t % 16 == 0):
-                s_hi = 2 if 2 in shape else 1
-                pos = sorted(
-                    [
-                        {"string": bass_s, "fret": shape[bass_s], "let_ring": True},
-                        {"string": s_hi, "fret": shape[s_hi], "let_ring": True},
-                    ],
-                    key=lambda x: x["string"],
-                )
-                arp_dyn = "mf"
-                arp_brush = 16
+                s_hi = allowed_inner[0]
+                if s_hi != bass_s:
+                    pos = sorted(
+                        [
+                            {"string": bass_s, "fret": shape[bass_s], "let_ring": allow_let_ring},
+                            {"string": s_hi, "fret": shape[s_hi], "let_ring": allow_let_ring},
+                        ],
+                        key=lambda x: x["string"],
+                    )
+                else:
+                    pos = [{"string": bass_s, "fret": shape[bass_s], "let_ring": allow_let_ring}]
+                arp_dyn = "mp"
             else:
-                target_s = pattern_strings[step_idx % len(pattern_strings)]
-                if target_s not in shape:
-                    target_s = bass_s
-                pos = [{"string": target_s, "fret": shape[target_s], "let_ring": True}]
+                target_s = cycle[step_idx % len(cycle)]
+                pos = [{"string": target_s, "fret": shape[target_s], "let_ring": allow_let_ring}]
                 arp_dyn = "mp" if bar_pos in (2, 4, 6) else "p"
-                arp_brush = 0
             events.append(
                 {
                     "start_tick": t,
                     "dur_ticks": step_ticks,
                     "positions": pos,
                     "dynamics": arp_dyn,
-                    "brush_type": "bd" if arp_brush > 0 else None,
-                    "brush_ticks": arp_brush,
+                    "brush_type": None,
+                    "brush_ticks": 0,
                 }
             )
         t += step_ticks
@@ -1192,12 +1911,17 @@ def build_bar_chord_chart(
     num_bars: int,
     ticks_per_bar: int,
     sections: list[str] | None = None,
+    bar_specs: list[dict] | None = None,
 ) -> list[dict]:
+    specs = bar_specs or [
+        {"bar_idx": i, "start_tick": i * ticks_per_bar, "end_tick": (i + 1) * ticks_per_bar, "dur_ticks": ticks_per_bar, "ts": [ticks_per_bar // 4, 4]}
+        for i in range(num_bars)
+    ]
     bars_summary = []
     prev_sec = None
     for b in range(num_bars):
-        b_start = b * ticks_per_bar
-        b_end = (b + 1) * ticks_per_bar
+        b_start = specs[b]["start_tick"]
+        b_end = specs[b]["end_tick"]
         bar_chords: list[str] = []
         for ch in chords:
             overlap = min(b_end, ch["end_tick"]) - max(b_start, ch["start_tick"])
@@ -1206,6 +1930,8 @@ def build_bar_chord_chart(
                     bar_chords.append(ch["name"])
         sec_code = sections[b] if (sections and b < len(sections)) else "VERSE"
         sec_cn, pattern_cn = SECTION_LABELS_CN.get(sec_code, ("段落", "弹唱伴奏"))
+        if specs[b].get("ts") == [2, 4]:
+            pattern_cn = "2/4 过渡拍"
         is_sec_start = sec_code != prev_sec
         prev_sec = sec_code
         bars_summary.append(
@@ -1217,17 +1943,14 @@ def build_bar_chord_chart(
                 "section_cn": sec_cn,
                 "pattern_cn": pattern_cn,
                 "section_start": is_sec_start,
+                "time_signature": specs[b].get("ts", [4, 4]),
             }
         )
     return bars_summary
 
 
 class GuitarArranger(BaseArranger):
-    """吉他谱编排器：
-    - 弹唱模式 (LEAD/ARRANGE) 默认优先产出适合日常练习的【吉他弹唱谱（前奏旋律+主歌分解+副歌扫弦）】，
-      同时提供【纯分解弹唱谱（全曲舒缓指弹分解）】与【指弹独奏参考（主旋律+和弦合奏）】。
-    - 原版吉他模式 (ORIGINAL) 产出原曲吉他声部复音扒谱。
-    """
+    """吉他谱编排器（支持和弦集智能变调夹、2/4过渡拍、完整前奏Riff与原曲律动自适应）。"""
 
     def arrange(self, score: dict) -> dict:
         guitar_cfg = load_config()["guitar"]
@@ -1237,6 +1960,9 @@ class GuitarArranger(BaseArranger):
         base_ticks_per_beat = 4
         beats_per_bar = int(meta["time_signature"][0])
         ticks_per_bar = beats_per_bar * base_ticks_per_beat
+
+        groove_info = meta.get("accompaniment_groove") or {}
+        groove_style = str(groove_info.get("recommended_style", "default"))
 
         if mode in ("LEAD", "ARRANGE"):
             user_subdiv = int(guitar_cfg.get("lead_subdivision", 2))
@@ -1249,18 +1975,26 @@ class GuitarArranger(BaseArranger):
             key_root=int(meta.get("key_root", 0)),
             key_mode=str(meta.get("key_mode", "major")),
             max_capo=int(guitar_cfg.get("max_capo", 7)),
+            chords=score.get("chords") or None,
         )
         capo = capo_info["capo"]
 
         beats = np.asarray(meta.get("beats", [0.0, 0.5]), dtype=float)
         downbeats = np.asarray(meta.get("downbeats", [0.0]), dtype=float)
-        first_bar_beat = 0
-        if len(downbeats) > 0 and len(beats) > 0:
+        bar_beat_starts_meta = list(meta.get("bar_beat_starts") or [])
+
+        # 先确定 pickup_shift_beats 以对齐所有音符与和弦起止点
+        if bar_beat_starts_meta:
+            first_bar_beat = int(bar_beat_starts_meta[0]) % beats_per_bar
+        elif len(downbeats) > 0 and len(beats) > 0:
             first_bar_beat = int(np.argmin(np.abs(beats - downbeats[0]))) % beats_per_bar
-        pickup_shift_beats = (beats_per_bar - first_bar_beat) % beats_per_bar
+        else:
+            first_bar_beat = 0
+        pickup_shift_beats = float((beats_per_bar - first_bar_beat) % beats_per_bar)
 
         raw_notes = score["tracks"][0]["notes"] if score.get("tracks") else []
-        max_midi = int(guitar_cfg.get("comfortable_max_midi", 74))
+        # 弹唱/指弹高潮副歌允许上探至 1 弦 12 品 (E5=76)，避免副歌高音被逐音硬砍八度
+        max_midi = max(76, int(guitar_cfg.get("comfortable_max_midi", 74)))
         if mode == "ORIGINAL":
             max_midi = max(max_midi, 64 + int(guitar_cfg.get("max_fret", 12)))
 
@@ -1276,9 +2010,10 @@ class GuitarArranger(BaseArranger):
         for n in folded_notes:
             shifted_beat = float(n["onset_beat"]) + pickup_shift_beats
             st_raw = max(0, int(round(shifted_beat * base_ticks_per_beat)))
-            st = int(round(st_raw / grid_step)) * grid_step
-            dt_raw = max(grid_step, int(round(float(n["dur_beats"]) * base_ticks_per_beat)))
-            dt = max(grid_step, int(round(dt_raw / grid_step)) * grid_step)
+            step_here = 1 if (mode in ("LEAD", "ARRANGE") and n.get("note_role") == "inst") else grid_step
+            st = int(round(st_raw / step_here)) * step_here
+            dt_raw = max(step_here, int(round(float(n["dur_beats"]) * base_ticks_per_beat)))
+            dt = max(step_here, int(round(dt_raw / step_here)) * step_here)
             tick_buckets.setdefault(st, []).append({**n, "start_tick": st, "dur_ticks": dt})
 
         sorted_ticks = sorted(tick_buckets.keys())
@@ -1296,22 +2031,25 @@ class GuitarArranger(BaseArranger):
                     raw_dur = gap_to_next
                 elif (gap_to_next - raw_dur) <= legato_gap_ticks:
                     raw_dur = gap_to_next
-            raw_dur = max(grid_step, min(raw_dur, ticks_per_bar * 2))
+            raw_dur = max(1, min(raw_dur, ticks_per_bar * 2))
             chord_groups.append({"start_tick": st, "dur_ticks": raw_dur, "notes": bucket})
 
         pure_melody_events = assign_fingerings_dp(
             chord_groups,
             guitar_cfg,
             prefer_high_strings=(mode in ("LEAD", "ARRANGE")),
+            annotate_articulations=True,
         )
 
-        # 为前奏/间奏单独计算一套限制在 0~5 品（最高不超过 7 品）的低把位舒适引子指法，避免弹唱前奏高把位乱跳
+        # 前奏/间奏引子指法：放宽至 0~7 品舒适中低把位，保留前奏真实音高起伏不再强压到 A4 以下
         low_pos_intro_groups = []
         for grp in chord_groups:
+            if not any(n.get("note_role") == "inst" for n in grp["notes"]):
+                continue
             adapted_grp_notes = []
             for item in grp["notes"]:
                 rp = int(item["rel_pitch"])
-                while rp > 69:  # A4 (1弦5品)，超过 5 品的高音折回第一把位自然音区
+                while rp > 71:  # B4 (1弦7品)
                     rp -= 12
                 adapted_grp_notes.append({**item, "rel_pitch": rp})
             low_pos_intro_groups.append({**grp, "notes": adapted_grp_notes})
@@ -1321,9 +2059,10 @@ class GuitarArranger(BaseArranger):
                 low_pos_intro_groups,
                 guitar_cfg,
                 prefer_high_strings=True,
-                max_fret_override=5,
+                max_fret_override=7,
+                annotate_articulations=True,
             )
-            if mode in ("LEAD", "ARRANGE")
+            if (mode in ("LEAD", "ARRANGE") and low_pos_intro_groups)
             else []
         )
 
@@ -1331,7 +2070,12 @@ class GuitarArranger(BaseArranger):
         for ch in score.get("chords", []):
             sb = float(ch["start_beat"]) + pickup_shift_beats
             eb = float(ch["end_beat"]) + pickup_shift_beats
-            shaped_name = transpose_chord_name(int(ch["root"]), str(ch["quality"]), capo)
+            shaped_name = transpose_chord_name(
+                int(ch["root"]),
+                str(ch["quality"]),
+                capo,
+                bass=ch.get("bass"),
+            )
             if shaped_name != "N":
                 st_c = max(0, int(round(sb * base_ticks_per_beat)))
                 et_c = max(st_c + base_ticks_per_beat, int(round(eb * base_ticks_per_beat)))
@@ -1344,28 +2088,65 @@ class GuitarArranger(BaseArranger):
                             "end_tick": et_c,
                             "name": shaped_name,
                             "concert_name": ch["name"],
+                            "modulated": bool(ch.get("modulated", False)),
                         }
                     )
 
         max_event_tick = max((e["start_tick"] + e["dur_ticks"] for e in pure_melody_events), default=0)
         max_chord_tick = max((c["end_tick"] for c in shaped_chords), default=0)
-        # Ignore a weak sustain at the end of an otherwise complete measure.
-        # Keep any new attack or chord, even if it is very quiet.
-        last_bar = (max_chord_tick // ticks_per_bar) * ticks_per_bar
-        energy = meta.get("beat_energy", [])
-        if (last_bar and 0 < max_chord_tick - last_bar <= base_ticks_per_beat
+
+        # 构建精确的小节网格（包含任何曲中 2/4 呼吸过渡小节）
+        prelim_max_tick = max(ticks_per_bar, max_event_tick, max_chord_tick)
+        bar_specs, _ = _build_bar_specs(
+            beats=beats,
+            downbeats=downbeats,
+            bar_beat_starts_meta=bar_beat_starts_meta,
+            default_beats_per_bar=beats_per_bar,
+            base_ticks_per_beat=base_ticks_per_beat,
+            min_required_ticks=prelim_max_tick,
+        )
+
+        # 修剪尾随极微弱余音跨入的空白尾小节
+        if len(bar_specs) >= 2:
+            last_sp = bar_specs[-1]
+            last_bar = last_sp["start_tick"]
+            energy = meta.get("beat_energy", [])
+            if (
+                last_bar > 0
+                and 0 < max_chord_tick - last_bar <= base_ticks_per_beat
+                and shaped_chords
                 and shaped_chords[-1]["start_tick"] < last_bar
-                and len(energy) and energy[-1] < 0.25
-                and (not pure_melody_events or pure_melody_events[-1]["start_tick"] < last_bar)):
-            shaped_chords[-1]["end_tick"] = max_chord_tick = last_bar
-        # A final note's short release tail should not create an otherwise empty bar.
-        boundary = (max_event_tick // ticks_per_bar) * ticks_per_bar
-        if (0 < max_event_tick - boundary <= 2 and max_chord_tick <= boundary
-                and pure_melody_events and pure_melody_events[-1]["start_tick"] < boundary):
-            pure_melody_events[-1]["dur_ticks"] = boundary - pure_melody_events[-1]["start_tick"]
-            max_event_tick = boundary
-        total_ticks = max(ticks_per_bar, max_event_tick, max_chord_tick)
-        num_bars = int(np.ceil(total_ticks / ticks_per_bar))
+                and len(energy)
+                and energy[-1] < 0.25
+                and (not pure_melody_events or pure_melody_events[-1]["start_tick"] < last_bar)
+            ):
+                shaped_chords[-1]["end_tick"] = max_chord_tick = last_bar
+            if (
+                last_bar > 0
+                and 0 < max_event_tick - last_bar <= 2
+                and max_chord_tick <= last_bar
+                and pure_melody_events
+                and pure_melody_events[-1]["start_tick"] < last_bar
+            ):
+                pure_melody_events[-1]["dur_ticks"] = last_bar - pure_melody_events[-1]["start_tick"]
+                max_event_tick = last_bar
+            if max(max_event_tick, max_chord_tick) <= last_bar:
+                bar_specs.pop()
+
+        num_bars = len(bar_specs)
+        total_end_tick = bar_specs[-1]["end_tick"]
+
+        # 在 ORIGINAL 原版吉他模式下，同样在小节换和弦边界截断跨和弦 Let Ring 防浑浊，并在同和弦内保留低音弦连音共鸣
+        if mode == "ORIGINAL" and shaped_chords:
+            chord_change_set = {int(c["start_tick"]) for c in shaped_chords}
+            for sp in bar_specs:
+                changes_in_bar = [t for t in chord_change_set if sp["start_tick"] < t < sp["end_tick"]]
+                if changes_in_bar:
+                    first_chg = min(changes_in_bar)
+                    for ev in pure_melody_events:
+                        if sp["start_tick"] <= ev["start_tick"] < first_chg:
+                            for p in ev["positions"]:
+                                p["let_ring"] = False
 
         sections = (
             detect_song_sections(
@@ -1376,12 +2157,23 @@ class GuitarArranger(BaseArranger):
                 pickup_shift_beats=pickup_shift_beats,
                 beat_energy=meta.get("beat_energy"),
                 tab_source=str(meta.get("tab_source", "vocals")),
+                bar_specs=bar_specs,
             )
             if mode in ("LEAD", "ARRANGE")
             else ["ORIGINAL"] * num_bars
         )
 
-        bar_chords = build_bar_chord_chart(shaped_chords, num_bars, ticks_per_bar, sections=sections)
+        modulation = meta.get("modulation")
+        mod_bar_idx: int | None = None
+        mod_semis = 0
+        if isinstance(modulation, dict) and modulation.get("semitones"):
+            mod_tick = int(round((float(modulation["start_beat"]) + pickup_shift_beats) * base_ticks_per_beat))
+            mod_bar_idx = _bar_index_for_tick(bar_specs, mod_tick)
+            mod_semis = int(modulation["semitones"])
+
+        bar_chords = build_bar_chord_chart(
+            shaped_chords, num_bars, ticks_per_bar, sections=sections, bar_specs=bar_specs
+        )
         chord_diagrams = build_chord_diagrams_metadata(shaped_chords)
 
         bpm_val = float(meta.get("bpm", 80.0))
@@ -1398,6 +2190,10 @@ class GuitarArranger(BaseArranger):
                 bpm=bpm_val,
                 allow_strum=True,
                 max_span=max_span_val,
+                bar_specs=bar_specs,
+                groove_style=groove_style,
+                modulation_bar=mod_bar_idx,
+                modulation_semitones=mod_semis,
             )
             sing_finger_events, markers_finger = build_singing_practice_track(
                 shaped_chords=shaped_chords,
@@ -1408,6 +2204,10 @@ class GuitarArranger(BaseArranger):
                 bpm=bpm_val,
                 allow_strum=False,
                 max_span=max_span_val,
+                bar_specs=bar_specs,
+                groove_style=groove_style,
+                modulation_bar=mod_bar_idx,
+                modulation_semitones=mod_semis,
             )
             solo_chord_melody_events = enrich_melody_with_chord_tones(
                 pure_melody_events,
@@ -1415,6 +2215,7 @@ class GuitarArranger(BaseArranger):
                 num_bars=num_bars,
                 ticks_per_bar=ticks_per_bar,
                 max_span=max_span_val,
+                total_end_tick=total_end_tick,
             )
             arranged_tracks = [
                 {
@@ -1449,7 +2250,16 @@ class GuitarArranger(BaseArranger):
             primary_events = pure_melody_events
 
         has_chorus_strum = "CHORUS" in sections
-        if tier == "upbeat":
+        if groove_style == "percussive_chill":
+            verse_tip = "主歌 (原曲拍弦切音律动)：根 - 3 - 拍弦切音(x) - 抓(12)（第 2、4 拍右手轻拍琴弦切音还原原曲轻快弹性）"
+            chorus_tip = "副歌扫弦：↓  ✕↑ (空)↑✕↑（第 2、4 拍正拍右手鱼际切音扫弦）" if has_chorus_strum else verse_tip
+        elif groove_style == "palm_mute_drive":
+            verse_tip = "主歌 (原曲闷音推进)：右手鱼际轻靠琴桥闷音 {pm} 弹八分根音脉冲，第 2、4 拍点缀高音双音"
+            chorus_tip = "副歌扫弦：放开闷音饱满推进扫弦 ↓  ↓↑  ↓  ↓↑" if has_chorus_strum else verse_tip
+        elif groove_style == "sixteenth_flow" and tier == "ballad":
+            verse_tip = "主歌 (原曲 16 分细腻分解)：根 - 43 - 2 - 32 - 1 - 32 - 3 - 2（贴合原曲密集指弹分解织体）"
+            chorus_tip = "副歌扫弦：↓  ↓↑ (空)↑↓↑（强拍扎稳低音弦，上挑轻扫 1~3 弦）" if has_chorus_strum else verse_tip
+        elif tier == "upbeat":
             verse_tip = "主歌 (轻快不赶拍)：根(4分) - 抓123(4分) - 根(4分) - 抓123(4分) “咚-嚓-咚-嚓”四分律动"
             chorus_tip = "副歌扫弦：↓(4分)  ↓(4分)  ↓(4分)  ↓↑(8分) 稳健四分推进" if has_chorus_strum else verse_tip
         elif tier == "mid":
@@ -1462,11 +2272,15 @@ class GuitarArranger(BaseArranger):
                 if has_chorus_strum
                 else "全曲分解：根 - 3 - 2 - 3 - 1 - 3 - 2 - 3（换和弦时重弹新根音）"
             )
-        practice_guide = {
+
+        practice_guide: dict = {
             "tempo_tier": tier,
+            "groove_style": groove_style,
             "verse_pattern": verse_tip,
             "chorus_pattern": chorus_tip,
         }
+        if mod_bar_idx is not None and mod_semis > 0:
+            practice_guide["modulation_tip"] = f"第 {mod_bar_idx + 1} 小节起原曲整体升 {mod_semis} 个半音转调"
         if mode == "ORIGINAL":
             practice_guide = {"tempo_tier": tier}
 
@@ -1484,6 +2298,8 @@ class GuitarArranger(BaseArranger):
                 "subdivision": user_subdiv,
                 "ticks_per_bar": ticks_per_bar,
                 "num_bars": num_bars,
+                "bar_specs": bar_specs,
+                "modulation": modulation,
                 "practice_guide": practice_guide,
             },
             "chord_diagrams": chord_diagrams,

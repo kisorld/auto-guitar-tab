@@ -1,5 +1,8 @@
-"""S3 智能选轨与主旋律拼接模块：
-- 流行歌曲默认采用【弹唱/主旋律谱 (LEAD)】：有词段用 pYIN 提取干净人声旋律，前奏/间奏空白段自动拼接器乐主旋律；
+"""S3 智能选轨、独立前奏 Riff 提取与原曲伴奏律动特征分析模块：
+- 流行歌曲默认采用【弹唱/主旋律谱 (LEAD)】：
+  1. 有词段用 pYIN 提取干净人声旋律；
+  2. 前奏/间奏空白段按该区间主导乐器单独选轨（优先纯净 guitar.wav 或 piano.wav，拒绝三轨混音被高音弦乐掩盖吉他 Riff）；
+  3. 同步从分离后的 guitar.wav / 伴奏轨提取真实律动织体特征（16分分解慢摇、右手切音扫弦、摇滚闷音推进、柱式留白及真实吉他伴奏音符），供 S7 音频驱动编排使用。
 - 纯吉他独奏录音（或用户显式指定 guitar 模式）采用【原版吉他复音扒谱 (ORIGINAL)】。
 """
 from __future__ import annotations
@@ -7,18 +10,20 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+import librosa
 import numpy as np
+from scipy import signal as sp_signal
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from stages.amt.transcribe import transcribe_track, transcribe_vocal_pyin
+from stages.amt.transcribe import _run_basic_pitch_raw, postprocess_notes, transcribe_track, transcribe_vocal_pyin
 from utils_io import load_config, read_wav_safe, save_json, write_wav_safe
 
 NON_DRUM_STEMS = ["guitar", "vocals", "piano", "bass", "other"]
 ACCOMP_STEMS = ["bass", "piano", "guitar", "other"]
-MELODIC_INST_STEMS = ["piano", "guitar", "other"]
+MELODIC_INST_STEMS = ["guitar", "piano", "other"]
 
 
 def _rms_energy(y: np.ndarray) -> float:
@@ -27,25 +32,107 @@ def _rms_energy(y: np.ndarray) -> float:
     return float(np.sqrt(np.mean(np.square(y, dtype=np.float64))))
 
 
-def _find_non_vocal_gaps(vocal_notes: list[dict], total_dur_s: float, min_gap_s: float = 2.5) -> list[tuple[float, float]]:
-    """查找人声空白区（如前奏、间奏、尾奏），用于补入器乐主旋律。"""
+def _find_non_vocal_gaps(vocal_notes: list[dict], total_dur_s: float, min_gap_s: float = 2.4) -> list[tuple[float, float]]:
+    """查找人声空白区（如前奏、间奏、尾奏），用于补入真实器乐前奏/间奏 Riff。"""
     if not vocal_notes:
         return [(0.0, total_dur_s)]
 
     sorted_v = sorted(vocal_notes, key=lambda n: n["onset_s"])
     gaps: list[tuple[float, float]] = []
     if sorted_v[0]["onset_s"] >= min_gap_s:
-        gaps.append((0.0, sorted_v[0]["onset_s"] - 0.15))
+        gaps.append((0.0, sorted_v[0]["onset_s"] - 0.10))
 
     max_off = sorted_v[0]["offset_s"]
     for n in sorted_v[1:]:
         if n["onset_s"] - max_off >= min_gap_s:
-            gaps.append((max_off + 0.15, n["onset_s"] - 0.15))
+            gaps.append((max_off + 0.10, n["onset_s"] - 0.10))
         max_off = max(max_off, n["offset_s"])
 
     if total_dur_s - max_off >= min_gap_s:
-        gaps.append((max_off + 0.15, total_dur_s))
+        gaps.append((max_off + 0.10, total_dur_s))
     return gaps
+
+
+def _analyze_accompaniment_groove(
+    stem_waves: dict[str, np.ndarray],
+    ratios: dict[str, float],
+    sr: int,
+) -> dict:
+    """分析分离后原曲 guitar.wav / piano.wav 的真实伴奏律动织体特征（零额外深度学习开销，纯信号包络提取）。"""
+    g_wave = stem_waves.get("guitar", np.zeros(0, dtype=np.float32))
+    p_wave = stem_waves.get("piano", np.zeros(0, dtype=np.float32))
+    guitar_ratio = float(ratios.get("guitar", 0.0))
+    piano_ratio = float(ratios.get("piano", 0.0))
+
+    guitar_prominent = guitar_ratio >= 0.12 and len(g_wave) > sr * 2
+    primary_wave = g_wave if guitar_prominent else (p_wave if len(p_wave) > sr * 2 else g_wave)
+    primary_source = "guitar" if guitar_prominent else ("piano" if piano_ratio >= 0.10 else "accompaniment")
+
+    if len(primary_wave) < sr * 2 or _rms_energy(primary_wave) < 1e-4:
+        return {
+            "primary_source": primary_source,
+            "guitar_prominent": False,
+            "attack_rate_hz": 0.0,
+            "percussive_slap_ratio": 0.0,
+            "palm_mute_ratio": 0.0,
+            "recommended_style": "default",
+        }
+
+    hop = 512
+    onset_env = librosa.onset.onset_strength(y=primary_wave, sr=sr, hop_length=hop)
+    onsets = librosa.onset.onset_detect(
+        onset_envelope=onset_env,
+        sr=sr,
+        hop_length=hop,
+        delta=0.18,
+        wait=max(1, int(round(0.09 * sr / hop))),
+    )
+    dur_active = max(1.0, len(primary_wave) / float(sr))
+    attack_rate = float(len(onsets)) / dur_active
+
+    # 1) 高频瞬态(>2400Hz)与中频能量比：检测木吉他右手拍弦切音(Slap / Dead-note Strum)
+    nyq = 0.5 * sr
+    hi_cut = min(0.92, 2400.0 / nyq)
+    sos_hi = sp_signal.butter(3, hi_cut, btype="high", output="sos")
+    y_hi = sp_signal.sosfilt(sos_hi, primary_wave).astype(np.float32)
+    rms_full = librosa.feature.rms(y=primary_wave, hop_length=hop)[0] + 1e-8
+    rms_hi = librosa.feature.rms(y=y_hi, hop_length=hop)[0]
+    if len(onsets) >= 6:
+        on_clamped = np.clip(onsets, 0, len(rms_full) - 1)
+        hi_burst = float(np.percentile(rms_hi[on_clamped] / rms_full[on_clamped], 80))
+    else:
+        hi_burst = 0.0
+    percussive_slap_ratio = round(float(np.clip(hi_burst, 0.0, 1.5)), 4)
+
+    # 2) 短促低中频包络衰减比：检测流行摇滚右手闷音八分推进 (Palm Mute)
+    decay_ratios = []
+    for f_on in onsets[:120]:
+        if f_on + 5 < len(rms_full):
+            peak_v = float(rms_full[f_on])
+            tail_v = float(rms_full[f_on + 4])
+            if peak_v > 1e-4:
+                decay_ratios.append(tail_v / peak_v)
+    fast_decay_share = float(np.mean([1.0 if r < 0.42 else 0.0 for r in decay_ratios])) if decay_ratios else 0.0
+
+    if guitar_prominent and percussive_slap_ratio >= 0.42 and 1.6 <= attack_rate <= 5.2:
+        rec_style = "percussive_chill"     # 带右手切音(x)的民谣律动（如《小宇》《董小姐》类轻快切音弹唱）
+    elif guitar_prominent and fast_decay_share >= 0.58 and attack_rate >= 3.2:
+        rec_style = "palm_mute_drive"      # 闷音推进律动
+    elif attack_rate >= 4.4:
+        rec_style = "sixteenth_flow"       # 密集 16 分细腻分解织体
+    elif attack_rate <= 1.25 and not guitar_prominent:
+        rec_style = "sustained_ballad"     # 钢琴/弦乐长音留白柱式呼吸织体
+    else:
+        rec_style = "default"
+
+    return {
+        "primary_source": primary_source,
+        "guitar_prominent": guitar_prominent,
+        "attack_rate_hz": round(attack_rate, 3),
+        "percussive_slap_ratio": percussive_slap_ratio,
+        "palm_mute_ratio": round(fast_decay_share, 3),
+        "recommended_style": rec_style,
+    }
 
 
 def select_and_transcribe(
@@ -53,7 +140,7 @@ def select_and_transcribe(
     job_dir: Path,
     prefer_mode: str = "auto",
 ) -> dict:
-    """根据分离音轨特征与用户偏好选择最佳扒谱策略并输出音符与伴奏轨。"""
+    """根据分离音轨特征与用户偏好选择最佳扒谱策略并输出音符、前奏 Riff 与伴奏律动特征。"""
     cfg = load_config()
     sel_cfg = cfg["selection"]
     analysis_sr = int(cfg["cpu"].get("analysis_sr", 22050))
@@ -83,18 +170,17 @@ def select_and_transcribe(
     solo_vocal_max = float(sel_cfg.get("solo_guitar_max_vocal_ratio", 0.08))
     vocals_active_min = float(sel_cfg.get("vocals_active_ratio_min", 0.08))
 
-    # 决定最终编排模式：ORIGINAL (原版复音吉他) vs LEAD (和弦+单音主旋律弹唱谱)
     if prefer_mode == "guitar":
         mode = "ORIGINAL"
     elif prefer_mode == "lead":
         mode = "LEAD"
     else:
-        # auto: 只有当歌曲明显是纯吉他独奏/指弹（吉他占比高且几乎无人声）时才启用复音吉他扒谱
         if ratios.get("guitar", 0.0) >= solo_guitar_min and ratios.get("vocals", 0.0) <= solo_vocal_max:
             mode = "ORIGINAL"
         else:
             mode = "LEAD"
 
+    accompaniment_groove = _analyze_accompaniment_groove(stem_waves, ratios, analysis_sr)
     notes: list[dict] = []
     tab_source = "guitar"
 
@@ -105,7 +191,6 @@ def select_and_transcribe(
         print(f"[S3] 采用【原版吉他声部模式】，音源: {tab_source} (吉他能量占比 {ratios.get('guitar', 0):.1%})", flush=True)
         notes = transcribe_track(target_wav, mode="ORIGINAL")
     else:
-        # LEAD 弹唱/主旋律模式
         has_vocals = ratios.get("vocals", 0.0) >= vocals_active_min and (stems_dir / "vocals.wav").exists()
         vocal_notes: list[dict] = []
         if has_vocals:
@@ -114,46 +199,77 @@ def select_and_transcribe(
             for vn in vocal_notes:
                 vn["note_role"] = "vocal"
 
-        # 合成器乐旋律轨（piano + guitar + other），用于纯音乐或填补人声前奏/间奏
-        inst_melody_mix = np.zeros(max_len, dtype=np.float32)
         best_inst = max(MELODIC_INST_STEMS, key=lambda s: ratios.get(s, 0.0))
-        for s in MELODIC_INST_STEMS:
-            w = stem_waves.get(s)
-            if w is not None and len(w) > 0:
-                inst_melody_mix[: len(w)] += w
-        inst_peak = float(np.max(np.abs(inst_melody_mix))) if len(inst_melody_mix) > 0 else 0.0
-
-        gaps = _find_non_vocal_gaps(vocal_notes, total_dur_s, min_gap_s=2.8)
+        gaps = _find_non_vocal_gaps(vocal_notes, total_dur_s, min_gap_s=2.4)
         inst_notes_filled: list[dict] = []
-        if gaps and inst_peak > 1e-4:
-            inst_wav = job_dir / "inst_melody_mix.wav"
-            write_wav_safe(inst_wav, inst_melody_mix / inst_peak * 0.9, analysis_sr)
-            # 先过滤掉低音伴奏区的根音（< MIDI 55 即 G3 以下），再提取 Skyline 高音旋律线，避免前奏旋律掉进左手低音弦
-            cfg_inst = dict(cfg["transcription"])
-            cfg_inst["min_frequency_hz"] = 185.0
-            from stages.amt.transcribe import _run_basic_pitch_raw, postprocess_notes
 
-            raw_inst = _run_basic_pitch_raw(inst_wav, cfg_inst)
-            all_inst_notes = postprocess_notes(raw_inst, mode="LEAD", cfg=cfg_inst)
-
-            # 若有人声，将前奏/间奏高八度器乐音区对齐到人声中心音域附近，避免前奏高至10~12品而主歌在0~4品
+        if gaps:
+            # 按每个前奏/间奏区间独立挑选真正主导的单一乐器轨（优先纯净 guitar，其次 piano，最后 other），
+            # 彻底避免三轨混音后高音弦乐 Pad 掩盖中音区真实的木吉他前奏 Riff！
+            stem_note_cache: dict[str, list[dict]] = {}
             vocal_med = float(np.median([v["pitch"] for v in vocal_notes])) if vocal_notes else 64.0
+
             for g0, g1 in gaps:
-                seg_notes = [dict(n) for n in all_inst_notes if n["onset_s"] >= g0 and n["offset_s"] <= g1 + 0.1]
+                i0 = max(0, int(g0 * analysis_sr))
+                i1 = min(max_len, int(g1 * analysis_sr))
+                if i1 - i0 < int(0.5 * analysis_sr):
+                    continue
+
+                seg_energies = {
+                    s: _rms_energy(stem_waves[s][i0 : min(len(stem_waves[s]), i1)])
+                    for s in MELODIC_INST_STEMS
+                    if len(stem_waves.get(s, ())) > i0
+                }
+                seg_sum = sum(seg_energies.values())
+                if seg_sum <= 1e-4:
+                    continue
+
+                # 若前奏/间奏中木吉他占比 >= 28%，优先直接从 guitar.wav 提取原汁原味的吉他前奏指弹 Riff
+                if seg_energies.get("guitar", 0.0) >= 0.28 * seg_sum:
+                    chosen_stem = "guitar"
+                elif seg_energies.get("piano", 0.0) >= 0.35 * seg_sum:
+                    chosen_stem = "piano"
+                else:
+                    chosen_stem = max(seg_energies, key=seg_energies.get)
+
+                if chosen_stem not in stem_note_cache:
+                    stem_path = stems_dir / f"{chosen_stem}.wav"
+                    cfg_inst = dict(cfg["transcription"])
+                    if chosen_stem == "guitar":
+                        # 保留吉他自然低音与分解内音（E2=82Hz 以上），提取双声部吉他引子 Riff
+                        cfg_inst["min_frequency_hz"] = 80.0
+                        raw_s = _run_basic_pitch_raw(stem_path, cfg_inst)
+                        # 用复音限幅保留前奏吉他最多 2 个同时发声的旋律+根音/内音，以及单音 Skyline 供主旋律参考
+                        stem_note_cache[chosen_stem] = postprocess_notes(raw_s, mode="LEAD", cfg=cfg_inst)
+                    else:
+                        cfg_inst["min_frequency_hz"] = 165.0
+                        raw_s = _run_basic_pitch_raw(stem_path, cfg_inst)
+                        stem_note_cache[chosen_stem] = postprocess_notes(raw_s, mode="LEAD", cfg=cfg_inst)
+
+                seg_notes = [
+                    dict(n)
+                    for n in stem_note_cache[chosen_stem]
+                    if n["onset_s"] >= g0 - 0.05 and n["offset_s"] <= g1 + 0.12
+                ]
                 for sn in seg_notes:
                     sn["note_role"] = "inst"
-                if seg_notes and vocal_notes:
+                    sn["inst_source"] = chosen_stem
+                # 仅当非吉他高八度合成器/钢琴引子明显偏离吉他自然音区（> G5=79 或 < E3=52）时才做整段八度归拢
+                if seg_notes and chosen_stem != "guitar":
                     seg_med = float(np.median([sn["pitch"] for sn in seg_notes]))
-                    oct_shift = int(round((vocal_med - seg_med) / 12.0)) * 12
-                    for sn in seg_notes:
-                        sn["pitch"] = int(sn["pitch"]) + oct_shift
+                    if seg_med > 76.0 or seg_med < 50.0:
+                        oct_shift = int(round((vocal_med - seg_med) / 12.0)) * 12
+                        for sn in seg_notes:
+                            sn["pitch"] = int(sn["pitch"]) + oct_shift
                 inst_notes_filled.extend(seg_notes)
 
         if vocal_notes and inst_notes_filled:
             notes = sorted(vocal_notes + inst_notes_filled, key=lambda n: n["onset_s"])
-            tab_source = f"vocals+{best_inst}_intro"
+            used_insts = {n.get("inst_source", best_inst) for n in inst_notes_filled}
+            intro_tag = "guitar" if "guitar" in used_insts else best_inst
+            tab_source = f"vocals+{intro_tag}_intro"
             print(
-                f"[S3] 已融合人声旋律 ({len(vocal_notes)} 音) + 前奏/间奏器乐旋律 ({len(inst_notes_filled)} 音)",
+                f"[S3] 已融合人声旋律 ({len(vocal_notes)} 音) + 独立器乐前奏/间奏 Riff ({len(inst_notes_filled)} 音, 来源={intro_tag})",
                 flush=True,
             )
         elif vocal_notes:
@@ -166,7 +282,6 @@ def select_and_transcribe(
                 notes = transcribe_track(job_dir / "input.wav", mode="LEAD")
                 tab_source = "mix"
 
-    # 构建和声分析伴奏轨（bass + piano + guitar + other），同时保留独立 bass 轨供根音加权
     harmony_mix = np.zeros(max_len, dtype=np.float32)
     accomp_energy_sum = sum(energies.get(s, 0.0) for s in ACCOMP_STEMS)
 
@@ -195,6 +310,7 @@ def select_and_transcribe(
         "tab_source": tab_source,
         "harmony_source": harmony_source,
         "energy_ratios": ratios,
+        "accompaniment_groove": accompaniment_groove,
         "note_count": len(notes),
         "harmony_wav": str(harmony_wav_path),
         "bass_wav": str(bass_wav) if (bass_wav.exists() and ratios.get("bass", 0.0) >= 0.02) else None,

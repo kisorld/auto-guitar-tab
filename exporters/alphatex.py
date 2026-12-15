@@ -1,11 +1,8 @@
-r"""S8 alphaTex 谱面导出器：
-- 支持多音轨导出：
-  1. 吉他弹唱谱（前奏低把位引子 + 主歌分解伴奏 + 副歌民谣扫弦）
-  2. 纯分解弹唱谱（全曲舒缓指弹分解伴奏）
-  3. 指弹独奏参考（人声主旋律 + 和弦音合奏）
-- 自动在谱面顶部生成本曲用到的【标准六线谱和弦指法图 (\chord)】
-- 支持段落标记框 (\section "主歌" "分解伴奏" / "副歌" "民谣扫弦")
-- 支持上下扫弦方向标记 ({bd N} 下扫 ↓ / {bu N} 上扫 ↑)、4/4 拍半小节切分连音标准排版、自然延音 ({lr}) 与强弱层次 ({dy})。
+r"""S8 alphaTex 谱面导出器（高还原度升级版）：
+- 支持动态变拍号小节（如曲中 \ts 2 4 呼吸扩展小节无缝切回 \ts 4 4）
+- 支持复音低音弦跨拍连音保持（tied_hold -> -.string，实现双声部低音持续共鸣且换和弦零串音）
+- 支持右手拍弦切音（x.string）、闷音（{pm}）、同弦击勾弦（{h}）、滑音（{sl}）、自然延音（{lr}）与强弱动态（{dy}）
+- 支持真实 960 TPQN 物理尺度的上下扫弦（{bd N} / {bu N}）与温暖慢速琶音（{ad N}）
 """
 from __future__ import annotations
 
@@ -51,10 +48,28 @@ def _format_chord_diagram_directive(diag: dict) -> str:
     return f'\\chord{props} "{name}" {tokens}'
 
 
-def _format_note_atom(p: dict, tied: bool) -> str:
-    base = f"-.{p['string']}" if tied else f"{p['fret']}.{p['string']}"
-    if p.get("let_ring"):
-        return f"{base}{{lr}}"
+def _format_note_atom(p: dict, tied: bool, prev_active_strings: set[int]) -> str:
+    s_num = int(p["string"])
+    is_tie = (tied or bool(p.get("tied_hold"))) and (s_num in prev_active_strings)
+    if is_tie:
+        base = f"-.{s_num}"
+    elif p.get("dead"):
+        base = f"x.{s_num}"
+    else:
+        base = f"{int(p['fret'])}.{s_num}"
+
+    fx: list[str] = []
+    if p.get("let_ring") and not p.get("dead"):
+        fx.append("lr")
+    if not is_tie and not p.get("dead"):
+        if p.get("hammer_pull"):
+            fx.append("h")
+        elif p.get("slide"):
+            fx.append("sl")
+        if p.get("palm_mute"):
+            fx.append("pm")
+    if fx:
+        return f"{base}{{{' '.join(fx)}}}"
     return base
 
 
@@ -63,18 +78,24 @@ def _format_beat_token(
     denom: int,
     dotted: bool,
     chord_label: str | None,
+    prev_active_strings: set[int],
     tied: bool = False,
     dynamics: str | None = None,
     brush_type: str | None = None,
     brush_ticks: int = 0,
-) -> str:
+) -> tuple[str, set[int]]:
     if not positions:
         core = "r"
+        next_active: set[int] = set()
     elif len(positions) == 1:
-        core = _format_note_atom(positions[0], tied=tied)
+        core = _format_note_atom(positions[0], tied=tied, prev_active_strings=prev_active_strings)
+        next_active = set() if positions[0].get("dead") else {int(positions[0]["string"])}
     else:
-        inner = " ".join(_format_note_atom(p, tied=tied) for p in positions)
+        inner = " ".join(
+            _format_note_atom(p, tied=tied, prev_active_strings=prev_active_strings) for p in positions
+        )
         core = f"({inner})"
+        next_active = {int(p["string"]) for p in positions if not p.get("dead")}
 
     props = []
     if dotted:
@@ -83,22 +104,40 @@ def _format_beat_token(
         props.append(f'ch "{_escape_quote(chord_label)}"')
     if dynamics and positions:
         props.append(f"dy {dynamics}")
-    if brush_ticks > 0 and positions and len(positions) >= 2 and not tied:
-        b_cmd = "bu" if brush_type == "bu" else "bd"
+
+    attacked_cnt = (
+        sum(
+            1
+            for p in positions
+            if not p.get("dead") and not ((tied or p.get("tied_hold")) and int(p["string"]) in prev_active_strings)
+        )
+        if positions
+        else 0
+    )
+    if brush_ticks > 0 and attacked_cnt >= 2 and not tied:
+        b_cmd = brush_type if brush_type in ("bu", "bd", "au", "ad") else "bd"
         props.append(f"{b_cmd} {int(brush_ticks)}")
 
     prop_str = f" {{{' '.join(props)}}}" if props else ""
-    return f":{denom} {core}{prop_str}"
+    return f":{denom} {core}{prop_str}", next_active
+
+
+def _locate_bar_index(bar_specs: list[dict], tick: int) -> int:
+    for sp in bar_specs:
+        if sp["start_tick"] <= tick < sp["end_tick"]:
+            return sp["bar_idx"]
+    return len(bar_specs) - 1
 
 
 def _render_single_track_bars(
     events: list[dict],
     chords: list[dict],
-    num_bars: int,
-    ticks_per_bar: int,
+    bar_specs: list[dict],
+    initial_ts: tuple[int, int],
     section_markers: dict | None = None,
 ) -> list[str]:
-    total_ticks = num_bars * ticks_per_bar
+    num_bars = len(bar_specs)
+    total_ticks = bar_specs[-1]["end_tick"]
     markers_map = section_markers or {}
 
     chord_at_tick: dict[int, str] = {}
@@ -115,19 +154,28 @@ def _render_single_track_bars(
         st = int(ev["start_tick"])
         if st >= total_ticks:
             break
-        if st > cursor:
-            raw_segments.append(
-                {
-                    "start": cursor,
-                    "dur": st - cursor,
-                    "positions": None,
-                    "dynamics": None,
-                    "brush_type": None,
-                    "brush_ticks": 0,
-                }
-            )
-            cursor = st
-        dur = min(int(ev["dur_ticks"]), total_ticks - st)
+        if st < cursor:
+            # 保护严格单调不重叠，防止产生超出小节容量的额外拍长
+            ev_end = st + int(ev["dur_ticks"])
+            if ev_end <= cursor:
+                continue
+            st = cursor
+            dur = min(ev_end - cursor, total_ticks - st)
+        else:
+            if st > cursor:
+                raw_segments.append(
+                    {
+                        "start": cursor,
+                        "dur": st - cursor,
+                        "positions": None,
+                        "dynamics": None,
+                        "brush_type": None,
+                        "brush_ticks": 0,
+                    }
+                )
+                cursor = st
+            dur = min(int(ev["dur_ticks"]), total_ticks - st)
+
         if dur > 0:
             raw_segments.append(
                 {
@@ -156,6 +204,7 @@ def _render_single_track_bars(
     chord_change_ticks = sorted(chord_at_tick.keys())
     bar_tokens: list[list[str]] = [[] for _ in range(num_bars)]
     current_dyn: str | None = None
+    prev_active_strings: set[int] = set()
 
     for seg in raw_segments:
         seg_pos = seg["positions"]
@@ -167,13 +216,15 @@ def _render_single_track_bars(
         is_continuation = False
 
         while cur_t < seg_end and cur_t < total_ticks:
-            bar_idx = cur_t // ticks_per_bar
-            bar_start = bar_idx * ticks_per_bar
-            next_boundary = min(seg_end, bar_start + ticks_per_bar)
+            bar_idx = _locate_bar_index(bar_specs, cur_t)
+            sp = bar_specs[bar_idx]
+            bar_start = sp["start_tick"]
+            bar_end = sp["end_tick"]
+            bar_dur = sp["dur_ticks"]
+            next_boundary = min(seg_end, bar_end)
 
-            # 4/4 拍标准切分记谱规则：从前半小节反拍跨过第 3 拍正拍（bar_mid）的切分音（如扫弦 ↓ ↓↑ ‿↑↓↑），
-            # 自动在第 3 拍中线拆为连音（:8 ‿ :8），符尾分组一目了然，日常看谱打拍子绝不眼花
-            if ticks_per_bar == 16 and (cur_t - bar_start) % 8 != 0:
+            # 4/4 拍标准切分记谱规则：跨过第 3 拍中线的反拍切分音拆为连音
+            if bar_dur == 16 and (cur_t - bar_start) % 8 != 0:
                 bar_mid = bar_start + 8
                 if cur_t < bar_mid < next_boundary:
                     next_boundary = bar_mid
@@ -191,11 +242,12 @@ def _render_single_track_bars(
                     emit_dyn = seg_dyn
                     current_dyn = seg_dyn
 
-                token = _format_beat_token(
+                token, prev_active_strings = _format_beat_token(
                     positions=seg_pos,
                     denom=denom,
                     dotted=dotted,
                     chord_label=ch_label,
+                    prev_active_strings=prev_active_strings,
                     tied=(is_continuation and seg_pos is not None),
                     dynamics=emit_dyn,
                     brush_type=(seg_btype if not is_continuation else None),
@@ -207,31 +259,53 @@ def _render_single_track_bars(
                     is_continuation = True
 
     out_lines: list[str] = []
+    cur_ts = (int(initial_ts[0]), int(initial_ts[1]))
     for b_idx, tokens in enumerate(bar_tokens):
         out_lines.append(f"// Bar {b_idx + 1}")
-        # 第 1 小节顶部已有 alphaTab 自动绘制的 ♩=BPM 与 Capo 标记，跳过第 1 小节的 \section 框避免文字重叠
+        sp_ts = bar_specs[b_idx].get("ts", [cur_ts[0], cur_ts[1]])
+        bar_ts = (int(sp_ts[0]), int(sp_ts[1]))
+        prefixes: list[str] = []
+        if bar_ts != cur_ts:
+            prefixes.append(f"\\ts {bar_ts[0]} {bar_ts[1]}")
+            cur_ts = bar_ts
+
         sec_info = None if b_idx == 0 else (markers_map.get(str(b_idx)) or markers_map.get(b_idx))
-        sec_prefix = ""
         if sec_info and len(sec_info) >= 2:
             m_tag = _escape_quote(str(sec_info[0]))
             m_txt = _escape_quote(str(sec_info[1]))
-            sec_prefix = f'\\section "{m_tag}" "{m_txt}" '
+            prefixes.append(f'\\section "{m_tag}" "{m_txt}"')
         elif sec_info and len(sec_info) == 1:
-            sec_prefix = f'\\section "{_escape_quote(str(sec_info[0]))}" '
-        # A final pipe starts an extra, empty measure in alphaTab.
+            prefixes.append(f'\\section "{_escape_quote(str(sec_info[0]))}"')
+
+        prefix_str = (" ".join(prefixes) + " ") if prefixes else ""
         divider = " |" if b_idx + 1 < num_bars else ""
-        out_lines.append(sec_prefix + " ".join(tokens) + divider)
+        out_lines.append(prefix_str + " ".join(tokens) + divider)
     return out_lines
 
 
 def export_alphatex(arranged: dict, out_path: Path | None = None) -> str:
-    """将编排结果导出为带顶部和弦指法图与段落标记的多轨 alphaTex 乐谱文本。"""
+    """将编排结果导出为带顶部和弦指法图、动态拍号与段落标记的多轨 alphaTex 乐谱文本。"""
     meta = arranged["meta"]
     ticks_per_bar = int(meta["ticks_per_bar"])
     num_bars = max(1, int(meta["num_bars"]))
-    ts_num, ts_den = meta["time_signature"]
+    ts_num, ts_den = int(meta["time_signature"][0]), int(meta["time_signature"][1])
     bpm = max(30, int(round(float(meta["bpm"]))))
     capo = int(meta["capo"])
+
+    raw_specs = meta.get("bar_specs")
+    if raw_specs and len(raw_specs) == num_bars:
+        bar_specs = raw_specs
+    else:
+        bar_specs = [
+            {
+                "bar_idx": i,
+                "start_tick": i * ticks_per_bar,
+                "end_tick": (i + 1) * ticks_per_bar,
+                "dur_ticks": ticks_per_bar,
+                "ts": [ts_num, ts_den],
+            }
+            for i in range(num_bars)
+        ]
 
     if meta["mode"] == "ORIGINAL":
         mode_cn = "原版吉他声部扒谱"
@@ -255,6 +329,7 @@ def export_alphatex(arranged: dict, out_path: Path | None = None) -> str:
     tracks = arranged.get("tracks") or [{"name": "Guitar", "events": arranged.get("events", [])}]
     chords = arranged.get("chords", [])
     chord_diagrams = arranged.get("chord_diagrams", [])
+    first_bar_ts = tuple(bar_specs[0].get("ts", [ts_num, ts_den]))
 
     for idx_tr, tr in enumerate(tracks):
         tr_title = tr["name"]
@@ -264,16 +339,15 @@ def export_alphatex(arranged: dict, out_path: Path | None = None) -> str:
         lines.append("\\instrument acousticguitarsteel")
         if capo > 0:
             lines.append(f"\\capo {capo}")
-        lines.append(f"\\ts {ts_num} {ts_den}")
+        lines.append(f"\\ts {int(first_bar_ts[0])} {int(first_bar_ts[1])}")
         for diag in chord_diagrams:
             lines.append(_format_chord_diagram_directive(diag))
         lines.extend(
             _render_single_track_bars(
                 events=tr["events"],
                 chords=chords,
-                num_bars=num_bars,
-                ticks_per_bar=ticks_per_bar,
-                # alphaTab 中 \section 属于全局 MasterBar，仅在主弹唱轨(第0轨)写入以免被副轨覆盖
+                bar_specs=bar_specs,
+                initial_ts=(int(first_bar_ts[0]), int(first_bar_ts[1])),
                 section_markers=tr.get("section_markers") if idx_tr == 0 else None,
             )
         )

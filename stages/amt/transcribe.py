@@ -117,14 +117,14 @@ def transcribe_vocal_pyin(wav_path: Path, cfg: dict | None = None) -> list[dict]
     prob_min = float(cfg.get("vocal_voiced_prob_min", 0.45))
     min_note_s = float(cfg.get("vocal_min_note_ms", 110)) / 1000.0
 
-    # 检测人声咬字起音帧（用于切分同音高的连续歌词字）
+    # 检测人声咬字起音帧（启用 backtrack 回溯到真实声母/起音起点，消除同音切分滞后 30~60ms 问题）
     onset_env = librosa.onset.onset_strength(y=y, sr=sr, hop_length=hop)
     onset_frames = set(
         librosa.onset.onset_detect(
             onset_envelope=onset_env,
             sr=sr,
             hop_length=hop,
-            backtrack=False,
+            backtrack=True,
             delta=0.22,
             wait=int(round(0.14 / frame_dt)),
         ).tolist()
@@ -232,7 +232,108 @@ def transcribe_vocal_pyin(wav_path: Path, cfg: dict | None = None) -> list[dict]
 
         flush_note(seg_len)
 
-    return notes
+    return _clean_vocal_scoops_and_glitches(notes)
+
+
+def _clean_vocal_scoops_and_glitches(notes: list[dict]) -> list[dict]:
+    """清理人声起音短暂上滑音（Scoop）碎音与孤立短时八度跳变毛刺，使旋律更贴合真实唱谱。"""
+    if len(notes) < 2:
+        return notes
+
+    cleaned: list[dict] = []
+    i = 0
+    while i < len(notes):
+        cur = dict(notes[i])
+        dur = cur["offset_s"] - cur["onset_s"]
+        if i + 1 < len(notes):
+            nxt = notes[i + 1]
+            nxt_dur = nxt["offset_s"] - nxt["onset_s"]
+            gap = nxt["onset_s"] - cur["offset_s"]
+            semi_diff = nxt["pitch"] - cur["pitch"]
+            # 典型歌手起音上滑音：短于 165ms、紧贴下一个长音（gap <= 35ms）、音高低 1~3 半音且能量更弱
+            if (
+                dur < 0.165
+                and nxt_dur >= 0.24
+                and gap <= 0.035
+                and 1 <= semi_diff <= 3
+                and cur["velocity"] <= nxt["velocity"] * 0.92
+            ):
+                merged_nxt = dict(nxt)
+                merged_nxt["onset_s"] = cur["onset_s"]
+                notes[i + 1] = merged_nxt
+                i += 1
+                continue
+
+        # 过滤夹在两个平稳音之间、短于 150ms 的孤立八度跳变毛刺（>= 11 半音突变又立即回落）
+        if (
+            cleaned
+            and i + 1 < len(notes)
+            and dur < 0.150
+            and abs(cur["pitch"] - cleaned[-1]["pitch"]) >= 11
+            and abs(notes[i + 1]["pitch"] - cleaned[-1]["pitch"]) <= 3
+        ):
+            i += 1
+            continue
+
+        cleaned.append(cur)
+        i += 1
+    return cleaned
+
+
+def _suppress_guitar_harmonics(notes: list[dict]) -> list[dict]:
+    """抑制木吉他低音弦强烈的二次谐波(+12半音)与三次谐波(+19半音)泛音误检，消除突兀的高把位(8~10品)假跳音。"""
+    if len(notes) < 2:
+        return notes
+
+    ordered = sorted(notes, key=lambda n: (n["onset_s"], n["pitch"]))
+    kept: list[dict] = []
+    for cand in ordered:
+        c_on, c_p, c_vel = cand["onset_s"], cand["pitch"], cand["velocity"]
+        is_overtone = False
+        for fund in kept:
+            if fund["pitch"] > 62 or fund["pitch"] >= c_p:
+                continue
+            # 同一时刻拨响（±38ms）或处于强低音包络起音瞬间
+            if abs(c_on - fund["onset_s"]) <= 0.038 or (fund["onset_s"] <= c_on <= fund["onset_s"] + 0.055):
+                diff = c_p - fund["pitch"]
+                if diff in (19, 24) and c_vel < fund["velocity"] * 0.82:
+                    is_overtone = True
+                    break
+                if diff == 12 and c_p >= 71 and c_vel < fund["velocity"] * 0.65:
+                    is_overtone = True
+                    break
+        if not is_overtone:
+            kept.append(cand)
+    return kept
+
+
+def _cluster_simultaneous_plucks(notes: list[dict], window_s: float = 0.038) -> list[dict]:
+    """将真人手指抓弦/扫弦 15~38ms 内的微错位复音聚拢到统一拍点，消除跨 16 分网格切碎的假休止符。"""
+    if len(notes) < 2:
+        return notes
+
+    ordered = sorted(notes, key=lambda n: (n["onset_s"], n["pitch"]))
+    out: list[dict] = []
+    idx = 0
+    while idx < len(ordered):
+        cluster = [dict(ordered[idx])]
+        j = idx + 1
+        while j < len(ordered) and (ordered[j]["onset_s"] - cluster[0]["onset_s"]) <= window_s:
+            if all(ordered[j]["pitch"] != c["pitch"] for c in cluster):
+                cluster.append(dict(ordered[j]))
+                j += 1
+            else:
+                break
+        if len(cluster) >= 2:
+            weights = np.array([c["velocity"] for c in cluster], dtype=float) + 1e-4
+            anchor_on = round(float(np.average([c["onset_s"] for c in cluster], weights=weights)), 4)
+            for c in cluster:
+                c["onset_s"] = anchor_on
+                if c["offset_s"] <= anchor_on + 0.05:
+                    c["offset_s"] = round(anchor_on + 0.08, 4)
+        out.extend(cluster)
+        idx = j
+    return out
 
 
 def postprocess_notes(raw_notes: list[dict], mode: str, cfg: dict) -> list[dict]:
@@ -266,8 +367,9 @@ def postprocess_notes(raw_notes: list[dict], mode: str, cfg: dict) -> list[dict]
     merged.sort(key=lambda n: (n["onset_s"], -n["pitch"]))
 
     if mode in ("ARRANGE", "LEAD"):
-        return _extract_skyline_melody(merged, min_len_s)
-    return _limit_polyphony(merged, max_poly=max_poly)
+        return _extract_skyline_melody(_suppress_guitar_harmonics(merged), min_len_s)
+    cleaned_poly = _cluster_simultaneous_plucks(_suppress_guitar_harmonics(merged))
+    return _limit_polyphony(cleaned_poly, max_poly=max_poly)
 
 
 def _extract_skyline_melody(notes: list[dict], min_len_s: float) -> list[dict]:

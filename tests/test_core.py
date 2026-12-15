@@ -232,3 +232,89 @@ def test_singing_practice_arrangement_sections_and_strumming() -> None:
     assert '\\section "副歌" "民谣扫弦"' in atex
     assert "bu " in atex and "bd " in atex
 
+
+def test_chord_driven_capo_recovers_from_fifth_key_confusion() -> None:
+    """验证即使上游调号发生属调五度误判(B major -> F# major)，基于真实和弦集横按率也能锁定 Capo 4 (G调) 而非满屏横按的 Capo 6。"""
+    # B major 典型卡农走向: B(11) - F#(6) - G#m(8) - D#m(3) - E(4) - C#m(1) - F#(6)
+    b_major_chords = [
+        {"start_beat": 0, "end_beat": 4, "root": 11, "quality": "maj", "name": "B"},
+        {"start_beat": 4, "end_beat": 8, "root": 6, "quality": "maj", "bass": 10, "name": "F#/Bb"},
+        {"start_beat": 8, "end_beat": 12, "root": 8, "quality": "min", "name": "Abm"},
+        {"start_beat": 12, "end_beat": 16, "root": 3, "quality": "min", "name": "Ebm"},
+        {"start_beat": 16, "end_beat": 20, "root": 4, "quality": "maj", "name": "E"},
+        {"start_beat": 20, "end_beat": 24, "root": 1, "quality": "min", "name": "C#m"},
+        {"start_beat": 24, "end_beat": 28, "root": 6, "quality": "maj", "name": "F#"},
+    ]
+    plan = choose_capo(key_root=6, key_mode="major", max_capo=7, chords=b_major_chords)
+    assert plan["capo"] == 4
+    assert plan["shape_key"] == "G"
+    assert plan["original_key"] == "B major"
+    assert transpose_chord_name(6, "maj", capo=4, bass=10) == "D/F#"
+
+
+def test_slash_bass_healing_and_dynamic_2_4_transition_bar() -> None:
+    """验证 C -> G/B -> Am 不会被 B 低音误判成 Bm，且曲中 2/4 过渡小节能正确导出 \\ts 2 4 与 \\ts 4 4。"""
+    beat_chroma = np.zeros((12, 12), dtype=float)
+    beat_bass = np.zeros((12, 12), dtype=float)
+    # 0..4 拍 C (C-E-G, bass C)
+    beat_chroma[[0, 4, 7], 0:4] = [[1.0], [0.85], [0.9]]
+    beat_bass[0, 0:4] = 1.0
+    # 4..6 拍 G/B (G-B-D, bass B=11，仅 2 拍 2/4 过渡或顺阶经过)
+    beat_chroma[[7, 11, 2], 4:6] = [[0.85], [0.95], [0.85]]
+    beat_bass[11, 4:6] = 1.0
+    # 6..10 拍 Am (A-C-E, bass A=9)
+    beat_chroma[[9, 0, 4], 6:10] = [[1.0], [0.85], [0.9]]
+    beat_bass[9, 6:10] = 1.0
+    # 10..12 拍 F (F-A-C, bass F=5)
+    beat_chroma[[5, 9, 0], 10:12] = [[1.0], [0.85], [0.9]]
+    beat_bass[5, 10:12] = 1.0
+
+    chords = decode_chords_viterbi(
+        beat_chroma=beat_chroma,
+        beat_energy=np.ones(12),
+        key_info={"root": 0, "mode": "major", "name": "C major"},
+        beat_bass_chroma=beat_bass,
+        bar_beat_starts=[0, 4, 6, 10],
+        enable_rich_chords=True,
+    )
+    names = [c["name"] for c in chords]
+    assert "G/B" in names and "Bm" not in names
+
+    # 验证含 2/4 过渡小节 + 完整前奏多音 Riff + 切音律动在导出 alphaTex 时拍长严丝合缝
+    beats = [i * 0.5 for i in range(15)]
+    downbeats = [0.0, 2.0, 3.0, 5.0]  # Bar 1: 4/4, Bar 2: 2/4 (2拍), Bar 3: 4/4
+    intro_notes = [
+        {"pitch": 64, "onset_s": 0.0, "offset_s": 0.5, "velocity": 0.8, "onset_beat": 0.0, "dur_beats": 1.0, "note_role": "inst"},
+        {"pitch": 67, "onset_s": 0.5, "offset_s": 1.0, "velocity": 0.8, "onset_beat": 1.0, "dur_beats": 1.0, "note_role": "inst"},
+        {"pitch": 69, "onset_s": 1.0, "offset_s": 2.0, "velocity": 0.8, "onset_beat": 2.0, "dur_beats": 2.0, "note_role": "inst"},
+        {"pitch": 60, "onset_s": 3.0, "offset_s": 4.0, "velocity": 0.8, "onset_beat": 6.0, "dur_beats": 2.0, "note_role": "vocal"},
+    ]
+    score = {
+        "meta": {
+            "title": "变拍与前奏Riff测试",
+            "bpm": 92.0,
+            "time_signature": [4, 4],
+            "key": "C major",
+            "key_root": 0,
+            "key_mode": "major",
+            "beats": beats,
+            "downbeats": downbeats,
+            "bar_beat_starts": [0, 4, 6, 10],
+            "accompaniment_groove": {"recommended_style": "percussive_chill"},
+            "mode": "LEAD",
+            "tab_source": "vocals+guitar_intro",
+        },
+        "chords": [
+            {"start_beat": 0, "end_beat": 4, "root": 0, "quality": "maj", "name": "C"},
+            {"start_beat": 4, "end_beat": 6, "root": 7, "quality": "maj", "bass": 11, "name": "G/B"},
+            {"start_beat": 6, "end_beat": 10, "root": 9, "quality": "min", "name": "Am"},
+        ],
+        "tracks": [{"role": "melody", "source": "vocals+guitar_intro", "notes": intro_notes}],
+    }
+    arranged = GuitarArranger().arrange(score)
+    atex = export_alphatex(arranged)
+    assert "\\ts 2 4" in atex and "\\ts 4 4" in atex
+    assert 'ch "G/B"' in atex
+    assert "x.2" in atex and "x.3" in atex  # 拍弦切音符号
+
+
