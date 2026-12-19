@@ -87,6 +87,24 @@ def generate_syncopated(out_dir: Path) -> Path:
     return wav
 
 
+def generate_folk_strumming(out_dir: Path) -> Path:
+    """Eight bars with the same down/down-up/up-down-up figure across chord changes."""
+    sr = 44100
+    beat = 60 / 96
+    y = np.zeros(round(sr * 32 * beat))
+    grips = [[48, 52, 55, 60, 64], [45, 52, 57, 60, 64], [41, 48, 53, 57, 60], [43, 50, 55, 59, 67]]
+    for bar, chord in enumerate(grips * 2):
+        for offset in (0, 1, 1.5, 2.5, 3, 3.5):
+            down = offset == int(offset)
+            for j, pitch in enumerate(chord if down else chord[::-1]):
+                start = round((beat * (4 * bar + offset) + j * 0.009) * sr)
+                note = _pluck_tone(midi_to_hz(pitch), 0.25, sr, 0.21 if down else 0.16)
+                y[start:start + len(note)] += note
+    wav = out_dir / "民谣扫弦.wav"
+    write_wav_safe(wav, y / np.max(np.abs(y)) * 0.8, sr)
+    return wav
+
+
 def generate_all(out_dir: Path) -> tuple[Path, Path]:
     out_dir.mkdir(parents=True, exist_ok=True)
     sr = 44100

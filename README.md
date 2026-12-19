@@ -32,13 +32,13 @@
 | 录音 | 建议选项 | 得到什么 |
 | --- | --- | --- |
 | 不确定录音类型 | 智能识别 | 根据分离结果选择弹唱或独奏 |
-| 有人声的歌曲、键盘或乐队混音 | 弹唱谱，保留音轨分离 | 跟随原曲伴奏的主轨、指弹与旋律参考轨 |
+| 有人声的歌曲、键盘或乐队混音 | 弹唱谱，保留音轨分离 | 按乐句编配的主轨、纯分解伴奏和指弹独奏参考 |
 | 单把吉他的干声 | 独奏谱，勾选跳过音轨分离 | 尽量保留原有节奏和复音关系 |
 | 很长的曲子 | 快速预览 | 默认先处理开头 60 秒，可再决定是否完整转录 |
 
-想跟着原曲弹唱时，先听第一轨。程序优先从分离出的吉他声部提取拨弦、扫弦、轻重和停顿，吉他较弱时会参考键盘等伴奏。练习页会标出跟随录音的小节数。证据不足的小节仍按和弦生成练习节奏。独奏谱也会尝试保留同音连拨和断奏。
+想边弹边唱时，先听第一轨。默认的 `singable` 模式每四小节分析一次原曲的轻重、疏密和扫弦方向，让同一段主歌或副歌保持可循环的节奏型。换和弦时右手继续原来的节奏，整小节的静音会保留。展开和弦走向下的「查看左手指法与右手节奏」，每组记号是一拍，↓ 下扫，↑ 上扫，✕ 拍弦切音，· 延音。
 
-已有曲谱会保留原样。更新后重启服务，重新上传同一首歌即可生成新版。想使用原来的和弦节奏型，可将 [config.yaml](config.yaml) 里的 `guitar.follow_accompaniment` 设为 `false`。详见[伴奏识别和评估方法](docs/ARCHITECTURE.md#伴奏识别和评估方法)。
+想保留录音里的逐次拨弦和停顿，可将 [config.yaml](config.yaml) 的 `guitar.arrangement_mode` 设为 `follow` 并保留 `follow_accompaniment` 为 `true`。想只按和弦与段落生成练习节奏，选 `pattern`。已有曲谱保持原样，重启服务并重新上传即可生成新版。详见[伴奏识别和评估方法](docs/ARCHITECTURE.md#伴奏识别和评估方法)。
 
 上传后可以离开进度页，在「我的曲谱」继续查看、搜索或收藏。任务可以取消，取消或失败后可重试。练习页支持切换音轨、钢弦与尼龙弦、六线谱与五线谱，速度范围为 0.5× 至 1.15×。点击和弦小节可跳转，开启循环后能指定起止小节。
 
@@ -59,10 +59,11 @@
 
 ```powershell
 .\run.ps1 "D:\音乐\合奏.mp3" -Mode lead -Preview -PreviewSeconds 45
+.\run.ps1 "D:\音乐\弹唱.wav" -Mode lead -ArrangementMode singable
 .\run.ps1 "D:\音乐\木吉他.wav" -Mode guitar -SkipSeparation -Title "练习曲"
 ```
 
-等效的 Python 入口是 `.\.venv-amt\Scripts\python.exe pipeline.py --help`。命令行默认在 `jobs/<任务编号>/` 中写入 `summary.json`、`chord_sheet.txt`、`output.atex`、`score.json`、`tab_viewer.html` 和各阶段结果。
+等效的 Python 入口是 `.\.venv-amt\Scripts\python.exe pipeline.py --help`。`-ArrangementMode` 对应 Python 的 `--arrangement-mode`，仅覆盖本次弹唱任务。命令行默认在 `jobs/<任务编号>/` 中写入 `summary.json`、`chord_sheet.txt`、`output.atex`、`score.json`、`arranged_guitar.json`、`tab_viewer.html` 和各阶段结果。
 
 ## 配置与排错
 

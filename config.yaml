@@ -45,6 +45,7 @@ harmony:
 
 guitar:
   arrangement_mode: "singable"          # singable(默认: 宏观律动编配弹唱谱) | follow(逐音跟随原曲伴奏) | pattern(纯模板练习谱)
+  strum_onnx_model: ""                  # 留空使用频谱规则；可填本地扫弦模型路径，输入输出约定见 docs/ARCHITECTURE.md
   follow_accompaniment: true            # 兼容字段：在 follow 模式下控制是否逐音跟随；设为 false 时回退纯模板
   tuning_midi: [40, 45, 50, 55, 59, 64]  # 6弦->1弦: E2, A2, D3, G3, B3, E4
   max_fret: 12

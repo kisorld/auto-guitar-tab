@@ -11,7 +11,7 @@
       <span>原调 {{ summary.original_key|replace(" major"," 大调")|replace(" minor"," 小调") }}</span>
       <span>{{ "变调夹 " ~ summary.capo ~ " 品" if summary.capo else "免变调夹" }} · {{ summary.shape_key }} 调指法</span>
       {% set source_bars = summary.practice_guide.get('source_bars', 0) %}
-      <span>{{ summary.num_bars }} 小节{% if source_bars %} · {{ "全曲" if source_bars == summary.num_bars else source_bars ~ " 小节" }}跟随原曲伴奏{% endif %}</span>
+      <span>{{ summary.num_bars }} 小节{% if source_bars %} · {{ "全曲" if source_bars == summary.num_bars else source_bars ~ " 小节" }}跟随原曲伴奏{% elif summary.practice_guide.get('phrases') %} · 按乐句编配{% endif %}</span>
     </div>
   </div>
   <div class="actions score-actions">
@@ -65,9 +65,10 @@
       </button>
     {% endfor %}
   </div>
-  {% if summary.chord_diagrams or summary.practice_guide.get('verse_pattern') %}
+  {% set has_rhythm = summary.practice_guide.get('verse_pattern') or summary.practice_guide.get('chorus_pattern') %}
+  {% if summary.chord_diagrams or has_rhythm %}
   <details class="tips">
-    <summary>查看左手指法{{ "与右手节奏" if summary.practice_guide.get("verse_pattern") else "" }}{{ icon('down',16) }}</summary>
+    <summary>查看左手指法{{ "与右手节奏" if has_rhythm else "" }}{{ icon('down',16) }}</summary>
     {% if summary.chord_diagrams %}
     <div class="grips">
       <span>第 6 弦 → 第 1 弦</span>
@@ -78,6 +79,7 @@
     {% endif %}
     {% if summary.practice_guide.get('verse_pattern') %}<p>{{ summary.practice_guide.verse_pattern }}</p>{% endif %}
     {% if summary.practice_guide.get('chorus_pattern') and summary.practice_guide.chorus_pattern != summary.practice_guide.verse_pattern %}<p>{{ summary.practice_guide.chorus_pattern }}</p>{% endif %}
+    {% if summary.practice_guide.get('phrases') %}<p>每组一拍，「低」弹和弦低音，数字表示弦号。↓ 下扫，↑ 上扫，✕ 拍弦切音，· 延音。</p>{% endif %}
   </details>
   {% endif %}
 </details>

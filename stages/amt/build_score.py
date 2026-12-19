@@ -44,6 +44,14 @@ def build_score_json(
         )
 
     groove = dict(selection_info.get("accompaniment_groove") or {})
+    if groove.get("strums"):
+        # Unpitched transients have no note duration. Keep these independent
+        # of Basic Pitch, including quiet upstrokes that it missed entirely.
+        hits = [h for h in groove["strums"] if beats[0] - 0.075 <= h["onset_s"] < beats[-1]]
+        starts = np.interp([h["onset_s"] for h in hits], beats, beat_indices)
+        groove["strums"] = [
+            {**hit, "onset_beat": round(float(start), 4)} for hit, start in zip(hits, starts)
+        ]
     if groove.get("attacks"):
         # Use the local beat intervals, not the song's average BPM. Keep
         # sub-beat precision until the arranger knows the pickup and meter.

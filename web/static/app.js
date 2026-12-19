@@ -55,7 +55,7 @@ function setupUpload(form) {
     const mode = form.elements.prefer_mode.value;
     $("#mode-description").textContent = ({
       auto: skip.checked ? "跳过分离时，智能识别将按纯吉他独奏处理。" : "根据人声和吉他占比，自动选择合适的谱型。",
-      lead: "主轨尽量跟随原曲伴奏，可切换到纯分解伴奏或指弹参考。",
+      lead: "主轨按原曲律动编配，可切换到纯分解伴奏或指弹参考。",
       guitar: "保留吉他声部的旋律、节奏与多音指法。",
     })[mode];
   }

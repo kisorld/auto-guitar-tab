@@ -2,13 +2,47 @@
 
 from __future__ import annotations
 
+import logging
+from functools import lru_cache
+from pathlib import Path
+
 import librosa
 import numpy as np
 from scipy.ndimage import maximum_filter1d, median_filter, uniform_filter1d
 from scipy.signal import find_peaks
 
 
-def _attack_envelopes(y: np.ndarray, sr: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+@lru_cache(maxsize=1)
+def _strum_session(path: str):
+    """Optional local model. The rule-based path never imports ONNX Runtime here."""
+    import onnxruntime as ort
+
+    return ort.InferenceSession(path, providers=["CPUExecutionProvider"])
+
+
+def _onnx_strums(path: str, log_mel: np.ndarray, times: np.ndarray) -> list[dict]:
+    """Adapter for [1, frames, 96] log-Mel -> [1, frames, 2] down/up onset probabilities."""
+    model = Path(path).expanduser()
+    if not model.is_absolute():
+        model = Path(__file__).resolve().parents[2] / model
+    session = _strum_session(str(model))
+    features = np.ascontiguousarray(log_mel.T[None], dtype=np.float32)
+    scores = session.run(None, {session.get_inputs()[0].name: features})[0]
+    if (scores.shape != (1, len(times), 2) or not np.isfinite(scores).all()
+            or scores.min() < 0 or scores.max() > 1):
+        raise ValueError("Expected down/up onset probabilities with shape [1, frames, 2]")
+    strength = scores[0].max(axis=1)
+    peaks = find_peaks(strength, height=0.5, distance=8)[0]
+    return [
+        {"onset_s": round(float(times[i]), 4), "strength": round(float(strength[i]), 3),
+         "direction": "bd" if scores[0, i, 0] >= scores[0, i, 1] else "bu"}
+        for i in peaks if times[i] >= 0
+    ]
+
+
+def _attack_envelopes(
+    y: np.ndarray, sr: int, strum_model: str = "",
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, list[dict] | None]:
     """SuperFlux on a log-mel spectrum, with some silence to catch the first pluck.
 
     As in librosa's SuperFlux example, compare with a local maximum in the
@@ -21,15 +55,60 @@ def _attack_envelopes(y: np.ndarray, sr: int) -> tuple[np.ndarray, np.ndarray, n
         y=padded, sr=sr, n_fft=1024, hop_length=hop, fmin=70, fmax=min(8000, sr * 0.48),
         n_mels=96, power=1,
     )
-    high = librosa.mel_frequencies(n_mels=len(mel), fmin=70, fmax=min(8000, sr * 0.48)) >= 2400
-    brightness = mel[high].sum(axis=0) / (mel.sum(axis=0) + 1e-8)
+    frequencies = librosa.mel_frequencies(n_mels=len(mel), fmin=70, fmax=min(8000, sr * 0.48))
+    energy = mel.sum(axis=0) + 1e-8
+    brightness = mel[frequencies >= 2400].sum(axis=0) / energy
+    centroid = np.einsum("i,ij->j", frequencies.astype(mel.dtype), mel) / energy
+    log_mel = np.log1p(mel * (1000 / max(1e-8, float(mel.max()))))
     flux = librosa.onset.onset_strength(
-        S=np.log1p(mel * (1000 / max(1e-8, float(mel.max())))),
-        sr=sr, hop_length=hop, lag=2, max_size=3, center=False,
+        S=log_mel, sr=sr, hop_length=hop, lag=2, max_size=3, center=False,
     )
     rms = librosa.feature.rms(y=padded, frame_length=3 * hop, hop_length=hop)[0]
     times = (np.arange(len(flux)) - pad) * (hop / sr)
-    return times, flux, rms, brightness
+    predictions = None
+    if strum_model:
+        try:
+            predictions = _onnx_strums(strum_model, log_mel, times)
+        except Exception as exc:
+            # A missing/incompatible optional model must not lose the entire song.
+            logging.getLogger(__name__).warning("扫弦模型不可用，改用频谱规则 (%s)", exc)
+    return times, flux, rms, brightness, centroid, predictions
+
+
+def _spectral_strums(
+    times: np.ndarray, flux: np.ndarray, rms: np.ndarray, brightness: np.ndarray, centroid: np.ndarray,
+    loud: float, strong: float,
+) -> list[dict]:
+    """Collect timing independently of note recognition, including unpitched upstrokes.
+
+    A lighter threshold than the note tracker is safe here. A transient only
+    gets a vote on a repeating grid, never a note of its own in the score.
+    """
+    peaks = find_peaks(flux, height=max(1e-5, 0.055 * strong), distance=8, prominence=0.035 * strong)[0]
+    result = []
+    for i in peaks:
+        if i + 5 >= len(times) or times[i] < -0.035:
+            continue
+        level = float(rms[i:i + 6].max())
+        before = float(rms[max(0, i - 4):i].mean())
+        if level < max(1e-4, 0.035 * loud) or level < 0.85 * before:
+            continue
+        # Measure relative movement across the brush, not absolute treble
+        # level (which depends strongly on instrument and microphone).
+        early = float(centroid[i:i + 2].mean())
+        late = float(centroid[i + 3:i + 6].mean())
+        delta = (late - early) / max(100.0, late + early)
+        bright = float(brightness[i:i + 5].max())
+        weight = min(1.0, float(flux[i]) / strong) * min(1.0, level / (0.2 * loud))
+        hit = {
+            "onset_s": round(max(0.0, float(times[i])), 4),
+            "strength": round(weight, 3), "brightness": round(bright, 3),
+            "centroid_delta": round(delta, 3),
+        }
+        if bright > 0.45 and i + 12 < len(times) and rms[i + 9:i + 13].max() < 0.2 * level:
+            hit["dead"] = True
+        result.append(hit)
+    return result
 
 
 def _attacked_pitches(frames: dict[str, np.ndarray], time_s: float) -> tuple[list[int], float, str | None]:
@@ -142,15 +221,25 @@ def combine_pulses(pulses: list[dict]) -> list[dict]:
 def extract_attacks(
     y: np.ndarray, sr: int, frames: dict[str, np.ndarray], source: str,
     beats: np.ndarray | None = None, pulses: list[dict] | None = None,
+    strumming: dict | None = None, strum_model: str = "",
 ) -> list[dict]:
     """Keep measured note attacks, their relative accents and audible releases, in seconds."""
     if len(y) < sr or np.max(np.abs(y)) < 1e-4:
         return []
-    times, flux, rms, brightness = _attack_envelopes(y, sr)
+    times, flux, rms, brightness, centroid, predictions = _attack_envelopes(
+        y, sr, strum_model if strumming is not None and source == "guitar" else "",
+    )
     if beats is not None and pulses is not None:
         pulses.extend(_backing_pulses(times, flux, rms, beats, source))
     loud = max(1e-5, float(np.percentile(rms, 99.5)), 0.12 * float(rms.max()))
     strong = max(1e-5, float(np.percentile(flux, 98)), 0.10 * float(flux.max()))
+    if strumming is not None and source == "guitar":
+        if predictions is None:
+            predictions = _spectral_strums(times, flux, rms, brightness, centroid, loud, strong)
+            strumming["strum_detector"] = "rules"
+        else:
+            strumming["strum_detector"] = "onnx"
+        strumming["strums"] = predictions
     # Approx. 80 ms refractory period groups the strings of a brush stroke.
     threshold = np.maximum(0.045 * strong, 3.2 * median_filter(flux, size=101))
     peaks = find_peaks(flux, height=threshold, distance=8)[0]

@@ -47,6 +47,8 @@ const [, , input, expectedBars, sfDir, arrangedPath] = process.argv;
 const score = alphaTab.importer.ScoreLoader.loadScoreFromBytes(new Uint8Array(fs.readFileSync(input)));
 assert.equal(score.masterBars.length, Number(expectedBars));
 const arranged = arrangedPath && JSON.parse(fs.readFileSync(arrangedPath, "utf8"));
+const { BrushDown, BrushUp, ArpeggioDown, ArpeggioUp } = alphaTab.model.BrushType;
+const brushes = { bd: BrushDown, bu: BrushUp, ad: ArpeggioDown, au: ArpeggioUp };
 if (arranged) {
   assert.equal(score.tracks.length, arranged.tracks.length);
   for (const [i, bar] of arranged.meta.bar_specs.entries()) {
@@ -57,9 +59,11 @@ for (const [index, track] of score.tracks.entries()) {
   assert.equal(track.staves[0].bars.length, Number(expectedBars));
   let tick = 0;
   const played = [];
+  const strokes = [];
   for (const bar of track.staves[0].bars) {
     const start = tick;
     for (const beat of bar.voices[0].beats) {
+      if (beat.brushType) strokes.push([tick, beat.brushType]);
       for (const n of beat.notes) {
         // alphaTab numbers strings from low to high, opposite to alphaTex.
         if (!n.isTieDestination) played.push([tick, 7 - n.string, n.isDead ? "x" : n.fret]);
@@ -76,6 +80,10 @@ for (const [index, track] of score.tracks.entries()) {
       .map(p => [e.start_tick * unit, p.string, p.dead ? "x" : p.fret]));
     const order = (a, b) => a[0] - b[0] || a[1] - b[1];
     assert.deepEqual(played.sort(order), expected.sort(order), track.name);
+    const expectedStrokes = arranged.tracks[index].events
+      .filter(e => e.brush_ticks > 0 && e.positions.filter(p => !p.dead && !p.tied_hold).length >= 2)
+      .map(e => [e.start_tick * unit, brushes[e.brush_type] ?? BrushDown]);
+    assert.deepEqual(strokes, expectedStrokes, track.name + " stroke directions");
   }
 }
 const file = new alphaTab.midi.MidiFile();

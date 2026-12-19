@@ -612,12 +612,14 @@ def _beats_with_librosa(y: np.ndarray, sr: int) -> tuple[np.ndarray, np.ndarray,
         return beats, beats[::4], False
 
     prior = float(np.atleast_1d(tempo)[0])
-    active = bool(np.max(np.abs(y[:int(0.08 * sr)])) > 0.06 * np.max(np.abs(y)))
+    # A single microphone click must not pin a whole strumming section to
+    # time zero. Look for a loud 10 ms frame relative to the music itself.
+    rms, _, rms_hop = _rms_attacks(y, sr)
+    active = bool(rms[:8].max() > max(0.2 * np.percentile(rms, 95), 0.06 * rms.max()))
     pulse = _stable_pulse(onset_env, sr, hop, prior, starts_active=active)
     if pulse is None and len(y) >= 8 * sr:
         # Muted notes and abrupt releases can dominate the spectral
         # novelty curve. Cross-check a higher-rate rising energy envelope.
-        rms, _, rms_hop = _rms_attacks(y, sr)
         smooth = np.sqrt(np.maximum(0, uniform_filter1d(rms.astype(float) ** 2, size=3)))
         attack = np.maximum(0, smooth - np.pad(smooth, (3, 0))[:-3])
         pulse = _stable_pulse(attack, sr, rms_hop, prior, starts_active=active)

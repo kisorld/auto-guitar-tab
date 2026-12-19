@@ -335,6 +335,8 @@ def export_alphatex(arranged: dict, out_path: Path | None = None) -> str:
         mode_cn = "原版吉他声部扒谱"
     elif meta.get("practice_guide", {}).get("source_bars"):
         mode_cn = "吉他弹唱谱 (跟随原曲伴奏)"
+    elif meta.get("practice_guide", {}).get("phrases"):
+        mode_cn = "吉他弹唱谱 (按乐句编配)"
     else:
         mode_cn = "吉他弹唱谱 (前奏引子 + 主歌分解 + 副歌民谣扫弦)"
 

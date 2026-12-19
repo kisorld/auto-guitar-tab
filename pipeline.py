@@ -208,6 +208,7 @@ def run_pipeline(
     create_viewer: bool = True,
     cancel_cb: Callable[[], bool] | None = None,
     cache_cb: Callable[[str], None] | None = None,
+    arrangement_mode: str | None = None,
 ) -> dict:
     """运行完整吉他扒谱流程并返回结果摘要。"""
     t_start = time.perf_counter()
@@ -363,6 +364,7 @@ def run_pipeline(
     report(65, "正在提取旋律与音符…")
     selection_info = select_and_transcribe(
         cached_stems_dir, job_dir, prefer_mode=effective_mode, beats=beats_info["beats"],
+        arrangement_mode=arrangement_mode,
     )
     notes = load_json(job_dir / "notes.json")
     if not notes and selection_info["mode"] == "ORIGINAL":
@@ -394,7 +396,7 @@ def run_pipeline(
 
     report(92, "正在编排指法、节奏和变调夹位置…")
     arranger = GuitarArranger()
-    arranged = arranger.arrange(score)
+    arranged = arranger.arrange(score, arrangement_mode=arrangement_mode)
     if not any(track["events"] for track in arranged["tracks"]):
         raise AudioInputError("没有识别到可演奏的音符或和弦，请换用更清晰的录音。")
     save_json(job_dir / "arranged_guitar.json", arranged)
@@ -459,6 +461,7 @@ def main() -> None:
         "--skip-separation", action="store_true", help="跳过音源分离（仅限无伴奏单把吉他纯干声！）"
     )
     parser.add_argument("--title", type=str, default=None, help="自定义谱面标题")
+    parser.add_argument("--arrangement-mode", choices=["singable", "follow", "pattern"], help="覆盖本次弹唱编配模式")
     args = parser.parse_args()
 
     summary = run_pipeline(
@@ -467,6 +470,7 @@ def main() -> None:
         preview_seconds=args.preview_seconds,
         skip_separation=args.skip_separation,
         prefer_mode=args.mode,
+        arrangement_mode=args.arrangement_mode,
         title=args.title,
     )
     print("\n================ 出谱摘要 ================")

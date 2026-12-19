@@ -7,6 +7,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from generate_test_songs import generate_folk_strumming
 
 from arrangers.guitar import (
     STANDARD_STRING_MIDI,
@@ -16,8 +17,8 @@ from arrangers.guitar import (
     enrich_melody_with_chord_tones,
 )
 from exporters.alphatex import export_alphatex
-from scripts.evaluate_guitarset import _f1, _reference
-from stages.amt import select_track
+from scripts.evaluate_guitarset import _f1, _reference, _strum_reference, evaluate
+from stages.amt import accompaniment, select_track
 from stages.amt.accompaniment import (
     _attacked_pitches,
     _backing_pulses,
@@ -28,8 +29,8 @@ from stages.amt.accompaniment import (
 from stages.amt.build_score import build_score_json
 from stages.amt.harmony import decode_chords_viterbi
 from stages.amt.transcribe import _extract_skyline_melody
-from stages.sep.beats import _stable_pulse
-from utils_io import load_config, save_json
+from stages.sep.beats import _beats_with_librosa, _stable_pulse
+from utils_io import load_config, read_wav_safe, save_json
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -79,6 +80,22 @@ def test_strummed_notes_are_scored_once_and_pitch_is_not_assumed():
     assert _f1(reference, [(0.04, {48, 55})]) == (2 / 3, 4 / 5)
 
 
+def test_direction_f1_requires_both_a_brush_at_the_right_time_and_the_right_direction(tmp_path):
+    score = _score([_hit(t, 48, 55, 64) for t in range(8)])
+    tab = GuitarArranger().arrange(score, arrangement_mode="singable")
+    labels = tmp_path / "recording.strums"
+    labels.write_text("".join(f"{t * 0.6}\tD\tC-major\n" for t in range(8)), encoding="utf-8")
+    reference = _strum_reference(labels)
+    tab["tracks"][0]["events"][0]["brush_type"] = "bu"
+    result = evaluate([], score, tab, strums=reference)
+    assert result["strum_onset_f1"] == result["onset_f1"] == 1
+    assert result["strum_direction_f1"] == 7 / 8
+    tab["tracks"][0]["events"][1]["brush_type"] = None
+    result = evaluate([], score, tab, strums=reference)
+    assert result["onset_f1"] == 1
+    assert result["strum_onset_f1"] == 14 / 15 and result["strum_direction_f1"] == 12 / 15
+
+
 def test_attack_evidence_separates_partials_from_new_strings():
     f = _frames()
     f["note"][:, 59 - 21] = 0.95  # already ringing
@@ -95,6 +112,80 @@ def test_attack_evidence_separates_partials_from_new_strings():
     f["onset"][58, 67 - 21] = 0.9
     pitches, _, direction = _attacked_pitches(f, 0.5)
     assert set(pitches) == {45, 57, 64} and direction == "bd"
+
+
+def _brush_audio():
+    sr = 22050
+    t = np.arange(round(sr * 0.18)) / sr
+    y = np.zeros(2 * sr, dtype=np.float32)
+    frequencies = [120, 260, 460, 660, 980]
+    for index, start in enumerate([0.10, 0.60, 1.10, 1.60]):
+        for j, freq in enumerate(frequencies if index % 2 == 0 else frequencies[::-1]):
+            offset = round((start + j * 0.012) * sr)
+            y[offset:offset + len(t)] += 0.22 * np.sin(2 * np.pi * freq * t) * np.exp(-8 * t)
+    return y, sr
+
+
+def test_spectral_brushes_survive_without_basic_pitch_and_follow_local_beats(tmp_path):
+    y, sr = _brush_audio()
+    groove = {}
+    assert extract_attacks(y, sr, _frames(), "guitar", strumming=groove) == []
+    assert groove["strum_detector"] == "rules"
+    hits = groove["strums"]
+    assert [h["onset_s"] for h in hits] == pytest.approx([0.1, 0.6, 1.1, 1.6], abs=0.025)
+    assert [h["centroid_delta"] > 0 for h in hits] == [True, False, True, False]
+    score = build_score_json(
+        "brushes", {"beats": [0, 0.5, 1.5, 2], "downbeats": [0], "bpm": 96,
+                    "time_signature": [4, 4], "duration_s": 2},
+        {"mode": "LEAD", "tab_source": "vocals", "harmony_source": "guitar", "accompaniment_groove": groove},
+        [], {"key": {"name": "C", "root": 0, "mode": "major"}, "chords": []}, tmp_path / "score.json",
+    )
+    mapped = score["meta"]["accompaniment_groove"]["strums"]
+    assert [h["onset_beat"] for h in mapped] == pytest.approx([0.2, 1.1, 1.6, 2.2], abs=0.04)
+    assert "onset_beat" not in hits[0]
+
+
+def test_optional_strum_model_reuses_log_mel_and_falls_back_on_bad_output(monkeypatch, caplog):
+    y, sr = _brush_audio()
+    calls = []
+
+    class Session:
+        name = "features"
+
+        def get_inputs(self):
+            return [self]
+
+        def run(self, outputs, inputs):
+            mel = inputs[self.name]
+            calls.append(mel.shape)
+            assert mel.shape[0] == 1 and mel.shape[2] == 96 and mel.dtype == np.float32
+            result = np.zeros((1, mel.shape[1], 2))
+            result[0, 16, 0], result[0, 66, 1] = 0.8, 0.9
+            return [result if len(calls) == 1 else result[:, :, :1]]
+
+    monkeypatch.setattr(accompaniment, "_strum_session", lambda path: Session())
+    groove = {}
+    extract_attacks(y, sr, _frames(), "guitar", strumming=groove)
+    assert not calls
+    rules = groove["strums"]
+    extract_attacks(y, sr, _frames(), "guitar", strumming=groove, strum_model="example.onnx")
+    assert groove["strum_detector"] == "onnx"
+    assert [h["direction"] for h in groove["strums"]] == ["bd", "bu"]
+    assert [h["onset_s"] for h in groove["strums"]] == pytest.approx([0.1, 0.6], abs=0.01)
+    extract_attacks(y, sr, _frames(), "guitar", strumming=groove, strum_model="example.onnx")
+    assert groove == {"strums": rules, "strum_detector": "rules"}
+    assert "改用频谱规则" in caplog.text
+
+
+def test_follow_brush_weighs_beat_and_centroid_without_adding_or_retiming_notes():
+    score = _score([_hit(t, 48, 55, 64) for t in (0, 0.5, 1, 1.5)])
+    score["meta"]["accompaniment_groove"]["strums"] = [
+        {"onset_beat": t, "strength": 0.9, "centroid_delta": delta}
+        for t, delta in ((0, -0.03), (0.5, 0.03), (1, -0.3), (1.5, 0.3), (3.5, -0.3))
+    ]
+    tab = GuitarArranger().arrange(score, arrangement_mode="follow")
+    measured = [e for e in tab["events"] if e["start_tick"] < 16]
+    assert [(e["start_tick"], e["brush_type"]) for e in measured] == [(0, "bd"), (2, "bu"), (4, "bu"), (6, "bd")]
 
 
 def test_pluck_detector_preserves_repeats_accents_and_releases():
@@ -367,6 +458,14 @@ def test_pulse_follows_stable_recording_and_rejects_tempo_change():
     envelope[20 * fps:] = 0
     envelope[20 * fps::40] = 1.0
     assert _stable_pulse(envelope, fps, 1, 108.0, starts_active=True) is None
+
+
+def test_mic_click_before_strumming_does_not_pull_the_pulse_to_zero(tmp_path):
+    y, sr = read_wav_safe(generate_folk_strumming(tmp_path), target_sr=22050, mono=True)
+    samples = np.pad(y, (round(0.45 * sr), 0))
+    samples[30] = 0.2 * np.max(y)
+    beats, _, _ = _beats_with_librosa(samples, sr)
+    assert beats[:4] == pytest.approx(0.45 + np.arange(4) * 60 / 96, abs=0.035)
 
 
 @pytest.mark.parametrize(("bpm", "division", "prior", "accents"), [

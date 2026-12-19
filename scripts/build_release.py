@@ -30,7 +30,7 @@ FILES_BY_DIRECTORY = {
     "docs": "ARCHITECTURE.md ARTWORK.md RELEASE.md",
     ".github/workflows": "ci.yml",
     "docs/images": "home.png score.png mobile.png",
-    "arrangers": "__init__.py base.py guitar.py",
+    "arrangers": "__init__.py base.py guitar.py phrases.py",
     "exporters": "__init__.py alphatex.py viewer.py",
     "stages": "__init__.py",
     "stages/amt": "__init__.py accompaniment.py build_score.py harmony.py preprocess.py select_track.py transcribe.py",
@@ -47,7 +47,7 @@ FILES_BY_DIRECTORY = {
     "scripts": "bootstrap.py build_release.py evaluate_guitarset.py make_soundfonts.py serve.py",
     "tests": (
         "browser_smoke.py check_playback.cjs generate_test_songs.py test_accompaniment.py test_audio_e2e.py test_core.py "
-        "test_pipeline.py test_release.py test_web.py"
+        "test_pipeline.py test_release.py test_singable_arrangement.py test_web.py"
     ),
 }
 SOURCES = sorted(

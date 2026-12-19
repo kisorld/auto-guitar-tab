@@ -57,16 +57,17 @@ def _accompaniment_sources(waves: dict[str, np.ndarray], sr: int) -> list[str]:
 
 def _measure_accompaniment(
     waves: dict[str, np.ndarray], sr: int, stems_dir: Path, cfg: dict, cache: dict | None,
-    beats: np.ndarray | None = None,
+    beats: np.ndarray | None = None, strum_model: str = "",
 ) -> dict:
     """Measure the selected sources, sharing each model pass with the intro/solo analysis."""
     sources = _accompaniment_sources(waves, sr)
     attacks, pulses = [], []
+    strumming: dict = {}
     for source in MELODIC_INST_STEMS:
         if source not in sources:
             continue
         raw, frames = predict_instrument(stems_dir / f"{source}.wav", cfg)
-        hits = extract_attacks(waves[source], sr, frames, source, beats, pulses)
+        hits = extract_attacks(waves[source], sr, frames, source, beats, pulses, strumming, strum_model)
         del frames
         for hit in hits:
             i = int(hit["onset_s"])
@@ -78,11 +79,16 @@ def _measure_accompaniment(
             cache[source] = postprocess_notes(raw, mode="LEAD", cfg=cfg)
 
     pulses = combine_pulses(pulses)
-    if not attacks and not pulses:
+    if strumming:
+        strumming["strums"] = [
+            h for h in strumming["strums"]
+            if int(h["onset_s"]) < len(sources) and sources[int(h["onset_s"])] == "guitar"
+        ]
+    if not attacks and not pulses and not strumming.get("strums"):
         return {}
     attacks.sort(key=lambda a: a["onset_s"])
     primary = max(MELODIC_INST_STEMS, key=sources.count)
-    return {"primary_source": primary, "attacks": attacks, "pulses": pulses}
+    return {"primary_source": primary, "attacks": attacks, "pulses": pulses, **strumming}
 
 
 def _find_non_vocal_gaps(vocal_notes: list[dict], total_dur_s: float, min_gap_s: float = 2.4) -> list[tuple[float, float]]:
@@ -193,6 +199,7 @@ def select_and_transcribe(
     job_dir: Path,
     prefer_mode: str = "auto",
     beats: list[float] | None = None,
+    arrangement_mode: str | None = None,
 ) -> dict:
     """根据分离音轨特征与用户偏好选择最佳扒谱策略并输出音符、前奏 Riff 与伴奏律动特征。"""
     cfg = load_config()
@@ -267,11 +274,13 @@ def select_and_transcribe(
         gaps = _find_non_vocal_gaps(vocal_notes, total_dur_s, min_gap_s=2.4)
         inst_notes_filled: list[dict] = []
         stem_note_cache: dict[str, list[dict]] = {}
-        if follow:
+        arrangement = arrangement_mode or cfg["guitar"].get("arrangement_mode")
+        if arrangement == "singable" or (arrangement != "pattern" and follow):
             weak_guitar = ratios["guitar"] < 0.18
             accompaniment_groove.update(_measure_accompaniment(
                 stem_waves, analysis_sr, stems_dir, cfg["transcription"], stem_note_cache if gaps else None,
                 np.asarray(beats) if weak_guitar and beats is not None else None,
+                cfg["guitar"].get("strum_onnx_model", ""),
             ))
 
         if gaps:

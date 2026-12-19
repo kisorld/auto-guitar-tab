@@ -8,10 +8,16 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from generate_test_songs import generate_all, generate_loose_arpeggio, generate_syncopated
+from generate_test_songs import (
+    generate_all,
+    generate_folk_strumming,
+    generate_loose_arpeggio,
+    generate_syncopated,
+)
 
 from arrangers.guitar import STANDARD_STRING_MIDI
 from pipeline import run_pipeline
+from scripts.evaluate_guitarset import evaluate_singable
 from stages.sep.model import prepare_model
 from utils_io import ensure_ffmpeg_in_path, load_json, save_json
 from web.examples import example_audio
@@ -77,7 +83,9 @@ def test_real_transcription_separation_export_and_cache(tmp_path):
         assert again["cache_hit"] and again["bar_chords"] == result["bar_chords"]
         assert "viewer_html" not in again["files"]
         if skip:
-            lead = run_pipeline(**params, job_id=f"lead_{index}", prefer_mode="lead", create_viewer=False)
+            lead = run_pipeline(
+                **params, job_id=f"lead_{index}", prefer_mode="lead", arrangement_mode="follow", create_viewer=False,
+            )
             assert lead["cache_hit"] and lead["practice_guide"]["source_bars"] == 4
             practice = load_json(jobs / f"lead_{index}" / "arranged_guitar.json")
             assert practice["meta"]["num_bars"] == 4
@@ -113,9 +121,32 @@ def test_real_transcription_separation_export_and_cache(tmp_path):
             assert not rebuilt["cache_hit"] and stem.is_file()
 
 
+def test_singable_strumming_from_audio_to_playable_tab(tmp_path):
+    result = run_pipeline(
+        generate_folk_strumming(tmp_path), job_id="folk", prefer_mode="lead", arrangement_mode="singable",
+        skip_separation=True, jobs_root=tmp_path, cache_root=tmp_path / "cache", create_viewer=False,
+    )
+    guide = result["practice_guide"]
+    assert guide["strum_detector"] == "rules"
+    assert [p["pattern"] for p in guide["phrases"]] == ["folk", "folk"]
+    assert [bar["display"] for bar in result["bar_chords"]] == ["C", "Am", "F", "G"] * 2
+    path = tmp_path / "folk/arranged_guitar.json"
+    tab = load_json(path)
+    strokes = [(0, "bd"), (4, "bd"), (6, "bu"), (10, "bu"), (12, "bd"), (14, "bu")]
+    assert [(e["start_tick"], e["brush_type"]) for e in tab["events"]] == [
+        (16 * bar + t, direction) for bar in range(8) for t, direction in strokes
+    ]
+    assert evaluate_singable(tab)["unintended_rest_ratio"] == 0
+    if shutil.which("node"):
+        subprocess.run(
+            ["node", ROOT / "tests/check_playback.cjs", result["files"]["alphatex"], "8", ROOT / "web/soundfonts", path],
+            check=True, timeout=60,
+        )
+
+
 def test_syncopated_accompaniment_has_no_false_pickup_or_release(tmp_path):
     result = run_pipeline(
-        generate_syncopated(tmp_path), job_id="sync", prefer_mode="lead", skip_separation=True,
+        generate_syncopated(tmp_path), job_id="sync", prefer_mode="lead", arrangement_mode="follow", skip_separation=True,
         jobs_root=tmp_path, cache_root=tmp_path / "cache", create_viewer=False,
     )
     assert result["bpm"] == pytest.approx(96, abs=0.5)

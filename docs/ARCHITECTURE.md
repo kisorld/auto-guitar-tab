@@ -90,24 +90,81 @@ CLI 和 Web 共用同一套识别、编排与导出代码。分离环境使用 P
 
 ## 伴奏识别和评估方法
 
-弹唱主轨默认跟随录音。设置 `guitar.follow_accompaniment: false` 可切回按和弦和段落生成练习节奏。第二轨保留纯分解伴奏，第三轨提供带主旋律的指弹参考。已有曲谱不会被改写，重新生成时会重算旧版的节拍缓存，并保留仍然有效的分轨。
+弹唱主轨默认按乐句编配。第二轨保留分解伴奏，第三轨提供带主旋律的指弹参考。已有曲谱不会被改写。新任务会更新旧版节拍缓存，已有的有效分轨仍可复用。
+
+| `guitar.arrangement_mode` | 适合的练习目标 | 主轨处理 |
+| --- | --- | --- |
+| `singable`（默认） | 边弹边唱 | 根据原曲选择易于循环的分解或扫弦型，保留过门、弱起和整小节留白 |
+| `follow` | 对着原曲练节奏 | 尽量保留实际拨弦、休止和三连音。兼容开关 `guitar.follow_accompaniment` 关闭时回退到模板 |
+| `pattern` | 练习换和弦 | 直接按速度、风格和段落生成练习节奏 |
+
+命令行的 `--arrangement-mode` 可以覆盖本次任务的设置。对单把吉他录音做弹唱编配时，使用 `--mode lead --skip-separation`。`--mode guitar` 仍生成独奏谱。
+
+### 从录音到乐句
 
 1. **选择伴奏。** 完整混音沿用 [Demucs](https://github.com/facebookresearch/demucs) 的六声部分离。按局部能量优先选择吉他、钢琴或其他乐器，减少短暂串音触发的切换。跳过分离时把输入当作单独的吉他。处理人声、鼓和乐器混合的录音时，请保留分离步骤。
 2. **识别拨弦。** [Basic Pitch](https://github.com/spotify/basic-pitch) 的逐帧音符与起音概率可区分仍在振动的弦和新弹的音。复用同一次推理的结果，结合 [librosa 的 SuperFlux 方法](https://librosa.org/doc/0.11.0/auto_examples/plot_superflux.html) 测量拨弦时间和相对强弱，减少颤音和突然收音带来的误判。吉他很弱时，连续多拍出现的瞬态可提供节奏线索，音高由和弦提供。
-3. **对齐与编配。** 跟踪节拍时，同时比较拍点及细分的周期、跨小节的重音重复和局部相位。只有稳定的录音使用全曲固定速度，其他录音沿用局部拍点。逐小节比较直拍与三连音，保留弱起、切分、休止及延音。根据实测音高、变调夹、和弦按法和把位移动安排弦品。键盘音域超出吉他范围时改用可弹的和弦音。证据不足时回退到原有练习节奏型。
-4. **导出。** 常规节奏每拍 4 个时间单位，包含三连音的乐谱使用 12 个，以便同时表示三等分和四等分。导出器将跨拍、跨小节的长音写成连音，必要时在小节线写入速度变化。测试用项目随附的 alphaTab 解析导出结果，比对新拨弦的位置、弦号、品位、变调夹和小节时长，并用两种音源合成验证。
+3. **测量扫弦。** 参考 [Klangio 的扫弦转录任务](https://github.com/Klangio/guitar-strumming-transcription)，在吉他轨上单独提取宽带瞬态。即使 Basic Pitch 漏掉轻扫，SuperFlux 峰值和高频亮度仍可参与投票。起音按局部拍点映射到十六分网格，相同位置只计一次。正反拍、低高音弦起音次序与扫弦前后的频谱质心变化共同判断下扫 `bd` 和上扫 `bu`。切音单独记为 `✕`。
+4. **选择乐句。** 借鉴 [AccoMontage2](https://github.com/billyblu2000/AccoMontage2) 的乐句检索思路，[模板库](../arrangers/guitar.py) 描述 4/4、3/4 的分解、扫弦和过门，以及 2/4 过渡拍。[选择器](../arrangers/phrases.py) 按最多四小节统计每拍起音数、每次起音的平均音数和有时值记录的空隙占比。它比较八分、十六分重音分布和模板的余弦相似度，用动态规划平衡整曲的匹配程度和切换代价。同段内保持同一节奏型和扫弦方向，段落、拍号或转调处可改选，指定过门单独处理。
+5. **映射和弦。** 选择变调夹时兼顾常用指法、把位移动和调性。每次换和弦按目标指法重新取弦，换在空扫处时轻拨新低音，右手保持原有拍位。跨小节延音会在和弦变化处截断，缺失的和弦用相邻按法补齐。整小节静音和弱起前的留白不会被填平。
+6. **导出。** 常规节奏每拍 4 个时间单位，包含三连音的乐谱使用 12 个。导出器将跨拍、跨小节的长音写成连音，必要时在小节线写入速度变化。测试用随附的 alphaTab 解析导出结果，比对新拨弦的位置、方向、弦号、品位、变调夹和小节时长，并用两种音源合成验证。
 
-以上流程在本机运行，使用项目已有依赖和权重。要复测，请将 [GuitarSet 1.1.0](https://zenodo.org/records/3371780) 的 `audio_mono-mic.zip` 和 `annotation.zip` 解压到同一父目录。脚本会递归查找同名的伴奏麦克风录音和 JAMS 文件，只把音频交给生成流程。
+在 `arranged_guitar.json` 中，`meta.practice_guide.phrases` 记录从 1 开始的起止小节、段落、两条伴奏轨选择的模板，以及 `density`、`voicing_intensity`、`rest_ratio`。这些特征描述输入录音。实际谱面的过门、引子和留白见 `bar_chords`。
+
+### 可选的 ONNX 扫弦检测
+
+默认 `guitar.strum_onnx_model` 留空，使用本机频谱规则，无需新增依赖或权重。要比较自备模型，填写本地绝对路径或相对于项目根目录的路径，在同一批音频上分别运行两次。推理使用已有的 ONNX Runtime CPU 后端。模型需要满足以下约定。
+
+- 第一个输入为 `float32[1, T, 96]`。单声道采样率取 `cpu.analysis_sr`，每帧步长为 `round(sr / 100)` 个采样，开头补 6 个步长的零。使用 librosa 默认居中窗，FFT 长度 1024，96 个 Mel 频带覆盖 70 Hz 至 `min(8000, 0.48 × sr)` Hz。幅度谱按整条音轨归一化为 `log1p(1000 × mel / max(mel.max(), 1e-8))`。
+- 第一个输出为 `[1, T, 2]`，最后一维依次为下扫和上扫起音概率，取值须在 0 到 1 之间。按每帧较大的概率取峰，阈值 0.5，峰间至少 8 帧，扣除开头补零后丢弃负时间。
+- `score.json` 的 `meta.accompaniment_groove.strum_detector` 标记实际使用的 `rules` 或 `onnx`。加载或推理失败、输出不符合约定时记录警告并回退到频谱规则。仓库没有附带训练好的扫弦模型。
+
+### 复测和指标
+
+单首弹唱谱可以直接读取命令行任务生成的 `arranged_guitar.json`。批量评估时，将 [GuitarSet 1.1.0](https://zenodo.org/records/3371780) 的 `audio_mono-mic.zip` 和 `annotation.zip` 解压到同一父目录，或准备 [Klangio GST 的手机录音和标注](https://github.com/Klangio/guitar-strumming-transcription/tree/main/dataset/klangio-gst-mm-2025)。脚本递归配对文件，只将音频交给生成流程。
 
 ```powershell
-.\.venv-amt\Scripts\python.exe scripts/evaluate_guitarset.py D:\datasets\GuitarSet --mode lead --csv guitarset.csv
+$python = ".\.venv-amt\Scripts\python.exe"
+& $python scripts/evaluate_guitarset.py --arranged jobs\EXAMPLE\arranged_guitar.json
+& $python scripts/evaluate_guitarset.py D:\datasets\GuitarSet --mode lead --arrangement-mode singable --csv singable.csv
+& $python scripts/evaluate_guitarset.py D:\datasets\GuitarSet --mode lead --arrangement-mode follow --csv follow.csv
+& $python scripts/evaluate_guitarset.py --strums D:\datasets\klangio-gst-mm-2025 --arrangement-mode singable --csv strums.csv
 ```
 
-这里用 `lead` 强制生成弹唱主轨，跳过单乐器录音不需要的分离。可切换到 `--mode guitar` 检查独奏谱。每个文件单独计分，最后取等权平均。将标注中距首根弦 70 毫秒内的拨弦归为一次，按时间顺序在 ±75 毫秒内一对一匹配。起音 F1 只看时间，音符 F1 还要求加上变调夹后的实际 MIDI 音高一致。回放起音 F1 使用导出的速度和小节时长，扣除弱起前为补齐小节添加的休止。三项指标都排除延音线的续音。
+`singable` 的四项编配指标按第一轨实际事件和和弦时长计算，范围为主歌与副歌，排除明确标注的静音小节和弱起前的空白。每段录音独立计分，最后取等权平均。没有可比较对象的指标显示为 `n/a`，不参加平均。
 
-### 本地对照结果
+| 指标 | 计算方式 |
+| --- | --- |
+| 同段节奏复用率 `pattern_reuse_rate` | 同段、同拍号的相邻小节中，起音位置和奏法完全一致的比例。跳过弱起小节、过门和空小节，转调处分开比较 |
+| 无意休止占比 `unintended_rest_ratio` | 有效时间里未被任何音符时值覆盖的比例，延音和跨小节连音按覆盖时间合并 |
+| 常用和弦占比 `common_chord_ratio` | 按变调夹后的指法名计算，开放和弦和常见横按占有效和弦时长的比例 |
+| 每小节换把次数 `hand_shifts_per_bar` | 按四品宽的手位估算最少移动次数，再除以有效小节数。空弦和拍弦不要求移动 |
 
-在 [GuitarSet](https://guitarset.weebly.com/) 的 180 段吉他伴奏实录上，将 [415306b](https://github.com/kisorld/auto-guitar-tab/commit/415306b136e3f0060d2824f26c714bc784bd63a9) 和本次修改用相同的规则计分。两版均使用 Basic Pitch 和 librosa，未启用可选的 Beat This! 权重。下表每行都是更新前 → 更新后的 F1，数值越高越好。
+GuitarSet 的逐音比较适合 `follow` 或 `--mode guitar`。将标注中距首根弦 70 毫秒内的拨弦归为一次，按时间顺序在 ±75 毫秒内一对一匹配。起音 F1 只看时间，音符 F1 还要求加上变调夹后的实际 MIDI 音高一致。回放起音 F1 使用导出的速度和小节时长，扣除弱起前为补齐小节添加的休止。三项指标都排除延音线的续音。
+
+`--strums` 配对 `*_phone.wav` 与 `*.strums`，沿用相同时间容差。`onset_f1` 对照全部起音，`strum_onset_f1` 只检查标成上下扫的事件，`strum_direction_f1` 还要求方向吻合。漏扫和多扫都会降低方向 F1。
+
+### 乐句编配的本机对照
+
+用 [Klangio GST](https://github.com/Klangio/guitar-strumming-transcription/tree/929e403f3256b055c1eea27064ae39f36905359e/dataset/klangio-gst-mm-2025) 的 82 段手机录音对比 [原有弹唱模式](https://github.com/kisorld/auto-guitar-tab/commit/c748c86e28635d35d717d7af2f448af03f391496) 与乐句编配。两版均使用 CPU，强制 `lead` 并跳过分离，新版使用默认频谱规则。下表仅计入未参与调整的 58 段录音，共 8,346 次标注扫弦。
+
+| 逐段取平均 | 原有弹唱 | 乐句编配 |
+| --- | ---: | ---: |
+| 全部起音 F1 | 0.614 | 0.798 |
+| 扫弦起音 F1 | 0.026 | 0.732 |
+| 扫弦起音与方向联合 F1 | 0.024 | 0.608 |
+
+旧版常将无人声的吉他伴奏编成分解和弦，所以很少输出扫弦标记。联合 F1 反映成谱结果，不能直接解释为已检测扫弦的方向正确率。复杂切分和多乐器混音仍需人工校对。复测时可从 CSV 排除开发时用过的 24 个录音编号。
+
+```text
+1001 1002 1006 1010 1015 1017 1023 1026
+2002 2003 2007 2008 2014 2016 2024 2027
+4003 4005 4008 4009 4016 4017 4020 4028
+```
+
+### 逐音跟随模式的历史对照
+
+在 [GuitarSet](https://guitarset.weebly.com/) 的 180 段吉他伴奏实录上，将 [415306b](https://github.com/kisorld/auto-guitar-tab/commit/415306b136e3f0060d2824f26c714bc784bd63a9) 和 [6882908](https://github.com/kisorld/auto-guitar-tab/commit/6882908f85e982f32356c9353a484d2b4f84bac4) 用相同的规则计分。两版均使用 Basic Pitch 和 librosa，未启用可选的 Beat This! 权重。下表每行都是更新前 → 更新后的 F1，数值越高越好。
 
 | 模式与曲风 | 录音数 | 起音 | 音符 | 按导出速度回放的起音 |
 | --- | ---: | ---: | ---: | ---: |
