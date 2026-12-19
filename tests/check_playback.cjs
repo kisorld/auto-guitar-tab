@@ -30,21 +30,52 @@ function render(midiFile, soundFont) {
   player.loadSoundFont(new Uint8Array(fs.readFileSync(soundFont)), false);
   player.loadMidiFile(midiFile);
   assert(player.isReadyForPlayback && player.play());
-  for (let i = 0; i < 50; i++) sink.sampleRequest.notify();
+  // Advance the virtual audio device. A silent pickup can outlast the
+  // synth buffer, so just requesting data never reaches the first note.
+  for (let i = 0; i < 1000 && (peak <= 0.001 || count < 2 * sink.sampleRate); i++) {
+    const before = count;
+    sink.sampleRequest.notify();
+    if (count > before) sink.samplesPlayed.notify((count - before) / 2);
+  }
   player.destroy();
   const rms = Math.sqrt(energy / count);
   assert(peak > 0.001 && rms > 0.0001, "Synth output is silent");
   return { peak, rms };
 }
 
-const [, , input, expectedBars, sfDir] = process.argv;
+const [, , input, expectedBars, sfDir, arrangedPath] = process.argv;
 const score = alphaTab.importer.ScoreLoader.loadScoreFromBytes(new Uint8Array(fs.readFileSync(input)));
 assert.equal(score.masterBars.length, Number(expectedBars));
-for (const track of score.tracks) {
+const arranged = arrangedPath && JSON.parse(fs.readFileSync(arrangedPath, "utf8"));
+if (arranged) {
+  assert.equal(score.tracks.length, arranged.tracks.length);
+  for (const [i, bar] of arranged.meta.bar_specs.entries()) {
+    if (bar.tempo) assert.equal(score.masterBars[i].tempoAutomation.value, bar.tempo);
+  }
+}
+for (const [index, track] of score.tracks.entries()) {
   assert.equal(track.staves[0].bars.length, Number(expectedBars));
+  let tick = 0;
+  const played = [];
   for (const bar of track.staves[0].bars) {
-    const ticks = bar.voices[0].beats.reduce((n, beat) => n + beat.playbackDuration, 0);
-    assert.equal(ticks, bar.masterBar.calculateDuration(), "Wrong bar length in " + track.name + " #" + bar.index);
+    const start = tick;
+    for (const beat of bar.voices[0].beats) {
+      for (const n of beat.notes) {
+        // alphaTab numbers strings from low to high, opposite to alphaTex.
+        if (!n.isTieDestination) played.push([tick, 7 - n.string, n.isDead ? "x" : n.fret]);
+      }
+      tick += beat.playbackDuration;
+    }
+    assert.equal(tick - start, bar.masterBar.calculateDuration(), "Wrong bar length in " + track.name + " #" + bar.index);
+  }
+  if (arranged) {
+    assert.equal(track.staves[0].capo, arranged.meta.capo);
+    const unit = 960 / arranged.meta.ticks_per_beat;
+    const expected = arranged.tracks[index].events.flatMap(e => e.positions
+      .filter(p => !p.tied_hold)
+      .map(p => [e.start_tick * unit, p.string, p.dead ? "x" : p.fret]));
+    const order = (a, b) => a[0] - b[0] || a[1] - b[1];
+    assert.deepEqual(played.sort(order), expected.sort(order), track.name);
   }
 }
 const file = new alphaTab.midi.MidiFile();

@@ -6,6 +6,7 @@ r"""S8 alphaTex 谱面导出器（高还原度升级版）：
 """
 from __future__ import annotations
 
+from bisect import bisect_right
 from pathlib import Path
 
 DURATION_TABLE: list[tuple[int, int, bool]] = [
@@ -83,6 +84,7 @@ def _format_beat_token(
     dynamics: str | None = None,
     brush_type: str | None = None,
     brush_ticks: int = 0,
+    triplet: bool = False,
 ) -> tuple[str, set[int]]:
     if not positions:
         core = "r"
@@ -100,6 +102,8 @@ def _format_beat_token(
     props = []
     if dotted:
         props.append("d")
+    if triplet:
+        props.append("tu 3")
     if chord_label:
         props.append(f'ch "{_escape_quote(chord_label)}"')
     if dynamics and positions:
@@ -135,6 +139,8 @@ def _render_single_track_bars(
     bar_specs: list[dict],
     initial_ts: tuple[int, int],
     section_markers: dict | None = None,
+    ticks_per_beat: int = 4,
+    write_tempo: bool = True,
 ) -> list[str]:
     num_bars = len(bar_specs)
     total_ticks = bar_specs[-1]["end_tick"]
@@ -201,7 +207,15 @@ def _render_single_track_bars(
             }
         )
 
-    chord_change_ticks = sorted(chord_at_tick.keys())
+    scale = ticks_per_beat // 4
+    # A subdivision at 4 or 8 out of 12 ticks makes this beat a triplet.
+    # Split all its notes AND rests at beat boundaries, leaving other beats
+    # (including the two practice alternatives) in ordinary notation.
+    triplets = {
+        seg["start"] // ticks_per_beat * ticks_per_beat
+        for seg in raw_segments if seg["start"] % scale
+    }
+    boundaries = sorted(set(chord_at_tick) | triplets | {t + ticks_per_beat for t in triplets})
     bar_tokens: list[list[str]] = [[] for _ in range(num_bars)]
     current_dyn: str | None = None
     prev_active_strings: set[int] = set()
@@ -224,18 +238,26 @@ def _render_single_track_bars(
             next_boundary = min(seg_end, bar_end)
 
             # 4/4 拍标准切分记谱规则：跨过第 3 拍中线的反拍切分音拆为连音
-            if bar_dur == 16 and (cur_t - bar_start) % 8 != 0:
-                bar_mid = bar_start + 8
+            if bar_dur == 4 * ticks_per_beat and (cur_t - bar_start) % (2 * ticks_per_beat) != 0:
+                bar_mid = bar_start + 2 * ticks_per_beat
                 if cur_t < bar_mid < next_boundary:
                     next_boundary = bar_mid
 
-            for ct in chord_change_ticks:
-                if cur_t < ct < next_boundary:
-                    next_boundary = ct
-                    break
+            i = bisect_right(boundaries, cur_t)
+            if i < len(boundaries):
+                next_boundary = min(next_boundary, boundaries[i])
 
             chunk = next_boundary - cur_t
-            for part_ticks, denom, dotted in decompose_ticks(chunk):
+            triplet = cur_t // ticks_per_beat * ticks_per_beat in triplets
+            if triplet:
+                if chunk not in (4, 8):
+                    raise ValueError("三连音时值不完整")
+                parts = [(chunk, 8 if chunk == 4 else 4, False)]
+            else:
+                if chunk % scale:
+                    raise ValueError("音符未对齐节拍网格")
+                parts = [(n * scale, d, dot) for n, d, dot in decompose_ticks(chunk // scale)]
+            for part_ticks, denom, dotted in parts:
                 ch_label = chord_at_tick.pop(cur_t, None)
                 emit_dyn = None
                 if seg_pos is not None and seg_dyn and seg_dyn != current_dyn:
@@ -252,6 +274,7 @@ def _render_single_track_bars(
                     dynamics=emit_dyn,
                     brush_type=(seg_btype if not is_continuation else None),
                     brush_ticks=(seg_brush if not is_continuation else 0),
+                    triplet=triplet,
                 )
                 bar_tokens[bar_idx].append(token)
                 cur_t += part_ticks
@@ -268,6 +291,8 @@ def _render_single_track_bars(
         if bar_ts != cur_ts:
             prefixes.append(f"\\ts {bar_ts[0]} {bar_ts[1]}")
             cur_ts = bar_ts
+        if write_tempo and b_idx and "tempo" in bar_specs[b_idx]:
+            prefixes.append(f"\\tempo {bar_specs[b_idx]['tempo']:g}")
 
         sec_info = None if b_idx == 0 else (markers_map.get(str(b_idx)) or markers_map.get(b_idx))
         if sec_info and len(sec_info) >= 2:
@@ -289,7 +314,6 @@ def export_alphatex(arranged: dict, out_path: Path | None = None) -> str:
     ticks_per_bar = int(meta["ticks_per_bar"])
     num_bars = max(1, int(meta["num_bars"]))
     ts_num, ts_den = int(meta["time_signature"][0]), int(meta["time_signature"][1])
-    bpm = max(30, int(round(float(meta["bpm"]))))
     capo = int(meta["capo"])
 
     raw_specs = meta.get("bar_specs")
@@ -309,6 +333,8 @@ def export_alphatex(arranged: dict, out_path: Path | None = None) -> str:
 
     if meta["mode"] == "ORIGINAL":
         mode_cn = "原版吉他声部扒谱"
+    elif meta.get("practice_guide", {}).get("source_bars"):
+        mode_cn = "吉他弹唱谱 (跟随原曲伴奏)"
     else:
         mode_cn = "吉他弹唱谱 (前奏引子 + 主歌分解 + 副歌民谣扫弦)"
 
@@ -319,10 +345,11 @@ def export_alphatex(arranged: dict, out_path: Path | None = None) -> str:
     )
     subtitle = f"原调 {meta['original_key']} | {capo_cn} | {mode_cn}"
 
+    bpm = max(30.0, float(bar_specs[0].get("tempo", meta["bpm"])))
     lines = [
         f'\\title "{_escape_quote(str(meta["title"]))}"',
         f'\\subtitle "{_escape_quote(subtitle)}"',
-        f"\\tempo {bpm}",
+        f"\\tempo {bpm:g}",
         ".",
     ]
 
@@ -349,6 +376,8 @@ def export_alphatex(arranged: dict, out_path: Path | None = None) -> str:
                 bar_specs=bar_specs,
                 initial_ts=(int(first_bar_ts[0]), int(first_bar_ts[1])),
                 section_markers=tr.get("section_markers") if idx_tr == 0 else None,
+                ticks_per_beat=int(meta.get("ticks_per_beat", 4)),
+                write_tempo=idx_tr == 0,
             )
         )
 

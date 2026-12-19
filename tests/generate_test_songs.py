@@ -62,6 +62,31 @@ def generate_loose_arpeggio(out_dir: Path) -> Path:
     return wav
 
 
+def generate_syncopated(out_dir: Path) -> Path:
+    """Four bars at 96 BPM, with offbeat dyads, gaps and a rolled final chord."""
+    sr = 44100
+    beat = 60 / 96
+    y = np.zeros(round(sr * 16 * beat) + sr // 10)
+    grips = [[48, 52, 55, 60, 64], [45, 52, 57, 60, 64], [41, 48, 53, 57, 60], [43, 50, 55, 59, 67]]
+    pattern = [(0, [0]), (0.75, [2]), (1.5, [3, 4]), (2, [1]), (2.75, [3]), (3.5, [2])]
+    for bar, chord in enumerate(grips):
+        for i, (offset, strings) in enumerate(pattern):
+            if bar == 3 and offset >= 2:
+                break
+            for j, string in enumerate(strings):
+                start = round((beat * (4 * bar + offset) + j * 0.008) * sr)
+                amp = [0.4, 0.24, 0.24, 0.35, 0.26, 0.23][i]
+                note = _pluck_tone(midi_to_hz(chord[string]), beat * (0.36 if i in (1, 2) else 0.49), sr, amp)
+                y[start:start + len(note)] += note
+    for j, pitch in enumerate(grips[-1]):
+        start = round((beat * 14 + j * 0.012) * sr)
+        note = _pluck_tone(midi_to_hz(pitch), beat * 1.95, sr, 0.21)
+        y[start:start + len(note)] += note
+    wav = out_dir / "切分伴奏.wav"
+    write_wav_safe(wav, y / np.max(np.abs(y)) * 0.8, sr)
+    return wav
+
+
 def generate_all(out_dir: Path) -> tuple[Path, Path]:
     out_dir.mkdir(parents=True, exist_ok=True)
     sr = 44100

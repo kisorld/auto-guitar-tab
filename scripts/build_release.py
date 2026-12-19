@@ -33,7 +33,7 @@ FILES_BY_DIRECTORY = {
     "arrangers": "__init__.py base.py guitar.py",
     "exporters": "__init__.py alphatex.py viewer.py",
     "stages": "__init__.py",
-    "stages/amt": "__init__.py build_score.py harmony.py preprocess.py select_track.py transcribe.py",
+    "stages/amt": "__init__.py accompaniment.py build_score.py harmony.py preprocess.py select_track.py transcribe.py",
     "stages/sep": "__init__.py beats.py model.py separate.py",
     "web": "__init__.py config.py examples.py server.py storage.py uploads.py worker.py",
     "web/templates": (
@@ -44,9 +44,9 @@ FILES_BY_DIRECTORY = {
     "web/vendor": "acoustic_master.js",
     "web/vendor/alphatab": "alphaTab.min.js LICENSE LICENSE.header",
     "web/vendor/alphatab/font": "Bravura.woff2 Bravura.woff Bravura.otf Bravura-OFL.txt",
-    "scripts": "bootstrap.py build_release.py make_soundfonts.py serve.py",
+    "scripts": "bootstrap.py build_release.py evaluate_guitarset.py make_soundfonts.py serve.py",
     "tests": (
-        "browser_smoke.py check_playback.cjs generate_test_songs.py test_audio_e2e.py test_core.py "
+        "browser_smoke.py check_playback.cjs generate_test_songs.py test_accompaniment.py test_audio_e2e.py test_core.py "
         "test_pipeline.py test_release.py test_web.py"
     ),
 }

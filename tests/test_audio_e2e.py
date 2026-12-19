@@ -8,11 +8,12 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from generate_test_songs import generate_all, generate_loose_arpeggio
+from generate_test_songs import generate_all, generate_loose_arpeggio, generate_syncopated
 
+from arrangers.guitar import STANDARD_STRING_MIDI
 from pipeline import run_pipeline
 from stages.sep.model import prepare_model
-from utils_io import ensure_ffmpeg_in_path, load_json
+from utils_io import ensure_ffmpeg_in_path, load_json, save_json
 from web.examples import example_audio
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -52,6 +53,10 @@ def test_real_transcription_separation_export_and_cache(tmp_path):
         assert result["original_key"] == key and result["capo"] == capo
         assert result["bpm"] == pytest.approx(tempo, abs=0.5)
         assert result["num_bars"] == 4
+        if skip:
+            arranged = load_json(jobs / f"song_{index}" / "arranged_guitar.json")
+            assert [e["start_tick"] for e in arranged["events"]] == list(range(0, 64, 2))
+            assert all(len(e["positions"]) == 1 for e in arranged["events"])
         assert [bar["display"] for bar in result["bar_chords"]] == ["C", "Am", "F", "G"]
         assert Path(result["files"]["viewer_html"]).stat().st_size > 1_000_000
         assert str(tmp_path) not in str(load_json(Path(result["files"]["score_json"])))
@@ -63,6 +68,7 @@ def test_real_transcription_separation_export_and_cache(tmp_path):
                     result["files"]["alphatex"],
                     "4",
                     ROOT / "web/soundfonts",
+                    jobs / f"song_{index}" / "arranged_guitar.json",
                 ],
                 check=True,
                 timeout=60,
@@ -70,12 +76,55 @@ def test_real_transcription_separation_export_and_cache(tmp_path):
         again = run_pipeline(**params, job_id=f"repeat_{index}", create_viewer=False)
         assert again["cache_hit"] and again["bar_chords"] == result["bar_chords"]
         assert "viewer_html" not in again["files"]
+        if skip:
+            lead = run_pipeline(**params, job_id=f"lead_{index}", prefer_mode="lead", create_viewer=False)
+            assert lead["cache_hit"] and lead["practice_guide"]["source_bars"] == 4
+            practice = load_json(jobs / f"lead_{index}" / "arranged_guitar.json")
+            assert practice["meta"]["num_bars"] == 4
+            assert [e["start_tick"] for e in practice["events"]] == list(range(0, 64, 2))
+            assert all(len(e["positions"]) == 1 for e in practice["events"])
+            # Check sounding pitches, independent of the chosen string.
+            for tab in (arranged, practice):
+                pitches = [
+                    STANDARD_STRING_MIDI[p["string"]] + p["fret"] + tab["meta"]["capo"]
+                    for ev in tab["events"] for p in ev["positions"]
+                ]
+                assert pitches[::8] == [48, 45, 41, 43]
+                if index == 0:
+                    assert pitches[:8] == [48, 55, 60, 64, 60, 55, 60, 64]
+                else:
+                    assert pitches[:8] == [48, 55, 60, 55, 64, 55, 60, 55]
         if skip and index == 0:
+            # A stale beat grid must not invalidate the much more expensive stems.
+            folder = cache / result["fingerprint"]
+            beat_file = folder / "beats.json"
+            old = load_json(beat_file)
+            old.pop("grid_version")
+            old["bpm"] = 60
+            save_json(beat_file, old)
+            stem = folder / "stems" / "guitar.wav"
+            modified = stem.stat().st_mtime_ns
+            refreshed = run_pipeline(**params, job_id="refreshed", create_viewer=False)
+            assert not refreshed["cache_hit"] and refreshed["bpm"] == 120
+            assert stem.stat().st_mtime_ns == modified
             # Missing stem, intact manifest. This must rebuild rather than reusing a bad cache.
-            stem = cache / result["fingerprint"] / "stems" / "guitar.wav"
             stem.unlink()
             rebuilt = run_pipeline(**params, job_id="rebuilt", create_viewer=False)
             assert not rebuilt["cache_hit"] and stem.is_file()
+
+
+def test_syncopated_accompaniment_has_no_false_pickup_or_release(tmp_path):
+    result = run_pipeline(
+        generate_syncopated(tmp_path), job_id="sync", prefer_mode="lead", skip_separation=True,
+        jobs_root=tmp_path, cache_root=tmp_path / "cache", create_viewer=False,
+    )
+    assert result["bpm"] == pytest.approx(96, abs=0.5)
+    assert [b["display"] for b in result["bar_chords"]] == ["C", "Am", "F", "G"]
+    events = load_json(tmp_path / "sync/arranged_guitar.json")["events"]
+    expected = [16 * i + st for i in range(3) for st in (0, 3, 6, 8, 11, 14)]
+    assert [e["start_tick"] for e in events] == expected + [48, 51, 54, 56]
+    assert len(events[-1]["positions"]) >= 3 and events[-1]["brush_type"] == "bd"
+    assert events[0]["dur_ticks"] < 3 and len(events[2]["positions"]) == 2
 
 
 def test_loose_arpeggio_with_silent_lead_and_tail(tmp_path):

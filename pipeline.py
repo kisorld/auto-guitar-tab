@@ -27,6 +27,7 @@ from stages.amt.build_score import build_score_json
 from stages.amt.harmony import analyze_harmony
 from stages.amt.preprocess import preprocess_audio
 from stages.amt.select_track import select_and_transcribe
+from stages.sep import BEAT_GRID_VERSION
 from utils_io import AudioInputError, load_config, load_json, read_wav_safe, save_json, write_wav_safe
 
 ProgressCallback = Callable[[int, str], None]
@@ -264,7 +265,10 @@ def run_pipeline(
     stems_ready = _valid_stems(
         cached_stems_dir, cfg["cpu"]["demucs_model"], skip_separation, prep["duration_s"], analysis_sr
     )
-    beats_ready = _valid_beats(_read_cache(cached_beats_json), prep["duration_s"])
+    cached_beats = _read_cache(cached_beats_json)
+    beats_ready = cached_beats.get("grid_version") == BEAT_GRID_VERSION and _valid_beats(
+        cached_beats, prep["duration_s"]
+    )
     cache_hit = bool(stems_ready and beats_ready)
 
     sep_py = _get_sep_python()
@@ -272,13 +276,15 @@ def run_pipeline(
     beats_script = PROJECT_ROOT / "stages" / "sep" / "beats.py"
     cpu_threads = int(cfg["cpu"].get("torch_threads", 8))
 
-    if skip_separation and not stems_ready:
+    if skip_separation and not cache_hit:
         report(10, "正在准备吉他独奏音轨…")
         cached_stems_dir.mkdir(parents=True, exist_ok=True)
-        y_mono, sr_a = read_wav_safe(input_wav, target_sr=analysis_sr, mono=True)
-        write_wav_safe(cached_stems_dir / "guitar.wav", y_mono, sr_a)
-        save_json(stems_meta_file, {"mode": "bypass_separation"})
-        stems_ready = True
+        guitar_wav = cached_stems_dir / "guitar.wav"
+        y_mono, sr_a = read_wav_safe(guitar_wav if stems_ready else input_wav, target_sr=analysis_sr, mono=True)
+        if not stems_ready:
+            write_wav_safe(guitar_wav, y_mono, sr_a)
+            save_json(stems_meta_file, {"mode": "bypass_separation"})
+            stems_ready = True
         if not beats_ready:
             from stages.sep.beats import try_regular_beats
 
@@ -355,7 +361,9 @@ def run_pipeline(
 
     effective_mode = "guitar" if skip_separation and prefer_mode == "auto" else prefer_mode
     report(65, "正在提取旋律与音符…")
-    selection_info = select_and_transcribe(cached_stems_dir, job_dir, prefer_mode=effective_mode)
+    selection_info = select_and_transcribe(
+        cached_stems_dir, job_dir, prefer_mode=effective_mode, beats=beats_info["beats"],
+    )
     notes = load_json(job_dir / "notes.json")
     if not notes and selection_info["mode"] == "ORIGINAL":
         raise AudioInputError("未识别到可用的吉他音符，请尝试弹唱模式或更清晰的录音。")

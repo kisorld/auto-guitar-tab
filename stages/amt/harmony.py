@@ -471,7 +471,6 @@ def _enrich_slash_and_color_chords(
 
         # 2) 色彩和弦升级（sus4 / 7 / m7b5）：采用严格阈值确保纯净三和弦不被误标
         p3_maj = (root + 4) % 12
-        p3_min = (root + 3) % 12
         p4 = (root + 5) % 12
         p5 = (root + 7) % 12
         pb5 = (root + 6) % 12
@@ -633,6 +632,13 @@ def decode_chords_viterbi(
     path[-1] = int(np.argmax(dp[:, -1]))
     for t in range(n_beats - 1, 0, -1):
         path[t - 1] = int(backptr[path[t], t])
+
+    # The transition penalty can pull the first chord back onto a silent
+    # strong beat. Never start a practice pattern in the recording's lead-in.
+    for i, energy in enumerate(rel_energy):
+        if energy >= 0.1 * no_chord_threshold:
+            break
+        path[i] = 24  # N
 
     chords: list[dict] = []
     cur_idx = path[0]
@@ -901,6 +907,18 @@ def analyze_harmony(
             bar_beat_starts=bar_beat_starts,
             **viterbi_kwargs,
         )
+
+    # A syncopated bass often makes beat three louder than beat one.
+    # If consecutive chord changes instead mark complete bars from the
+    # first sound, do not print a spurious pickup and two half-bars.
+    if (
+        not modulation and len(chords) >= 4 and chords[0]["start_beat"] == 0
+        and bar_beat_starts and bar_beat_starts[0] != 0
+        and all(b - a == beats_per_bar for a, b in zip(bar_beat_starts, bar_beat_starts[1:]))
+        and np.mean([c["start_beat"] % beats_per_bar == 0 for c in chords[1:]]) >= 0.8
+    ):
+        bar_beat_starts = list(range(0, len(valid_beats), beats_per_bar))
+        refined_downbeats = [round(float(valid_beats[i]), 4) for i in bar_beat_starts]
 
     max_be = float(np.percentile(beat_energy, 95)) + 1e-8 if len(beat_energy) > 0 else 1.0
     beat_energy_norm = [round(float(min(1.2, e / max_be)), 4) for e in beat_energy]

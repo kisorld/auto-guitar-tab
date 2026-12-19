@@ -10,7 +10,8 @@
       <span>{{ summary.time_signature|join('/') }} 拍</span>
       <span>原调 {{ summary.original_key|replace(" major"," 大调")|replace(" minor"," 小调") }}</span>
       <span>{{ "变调夹 " ~ summary.capo ~ " 品" if summary.capo else "免变调夹" }} · {{ summary.shape_key }} 调指法</span>
-      <span>{{ summary.num_bars }} 小节</span>
+      {% set source_bars = summary.practice_guide.get('source_bars', 0) %}
+      <span>{{ summary.num_bars }} 小节{% if source_bars %} · {{ "全曲" if source_bars == summary.num_bars else source_bars ~ " 小节" }}跟随原曲伴奏{% endif %}</span>
     </div>
   </div>
   <div class="actions score-actions">
@@ -59,7 +60,7 @@
   <summary><h2>{{ icon("music",20) }}和弦走向</h2><span>点选小节定位</span>{{ icon("down",18) }}</summary>
   <div class="bar-list">
     {% for bar in summary.bar_chords %}
-      <button class="measure" data-bar="{{ bar.bar }}" type="button" title="{{ bar.section_cn }} · 第 {{ bar.bar }} 小节" disabled>
+      <button class="measure" data-bar="{{ bar.bar }}" type="button" title="{{ bar.section_cn }} · 第 {{ bar.bar }} 小节{% if bar.pattern_cn %} · {{ bar.pattern_cn }}{% endif %}" disabled>
         <small>{{ bar.bar }}</small>{% if bar.section_start %}<span>{{ bar.section_cn }}</span>{% endif %}<strong>{{ bar.display }}</strong>
       </button>
     {% endfor %}

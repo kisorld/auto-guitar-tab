@@ -18,7 +18,14 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from stages.amt.transcribe import _run_basic_pitch_raw, postprocess_notes, transcribe_track, transcribe_vocal_pyin
+from stages.amt.accompaniment import combine_pulses, extract_attacks, restore_plucked_notes
+from stages.amt.transcribe import (
+    _run_basic_pitch_raw,
+    postprocess_notes,
+    predict_instrument,
+    transcribe_track,
+    transcribe_vocal_pyin,
+)
 from utils_io import load_config, read_wav_safe, save_json, write_wav_safe
 
 NON_DRUM_STEMS = ["guitar", "vocals", "piano", "bass", "other"]
@@ -30,6 +37,52 @@ def _rms_energy(y: np.ndarray) -> float:
     if len(y) == 0:
         return 0.0
     return float(np.sqrt(np.mean(np.square(y, dtype=np.float64))))
+
+
+def _accompaniment_sources(waves: dict[str, np.ndarray], sr: int) -> list[str]:
+    """Choose one backing instrument per second, avoiding vocal/drum/bass leakage."""
+    size = max((len(y) for y in waves.values()), default=0)
+    sources = []
+    for start in range(0, size, sr):
+        energy = {s: _rms_energy(y[start:start + sr]) for s, y in waves.items()}
+        strongest = max(energy.get(s, 0) for s in MELODIC_INST_STEMS)
+        threshold = max(1e-4, 0.08 * sum(energy.values()), 0.25 * strongest)
+        sources.append(next((s for s in MELODIC_INST_STEMS if energy.get(s, 0) >= threshold), ""))
+    # Avoid switching instruments for a single quiet beat or a separation glitch.
+    for i in range(1, len(sources) - 1):
+        if sources[i - 1] == sources[i + 1]:
+            sources[i] = sources[i - 1]
+    return sources
+
+
+def _measure_accompaniment(
+    waves: dict[str, np.ndarray], sr: int, stems_dir: Path, cfg: dict, cache: dict | None,
+    beats: np.ndarray | None = None,
+) -> dict:
+    """Measure the selected sources, sharing each model pass with the intro/solo analysis."""
+    sources = _accompaniment_sources(waves, sr)
+    attacks, pulses = [], []
+    for source in MELODIC_INST_STEMS:
+        if source not in sources:
+            continue
+        raw, frames = predict_instrument(stems_dir / f"{source}.wav", cfg)
+        hits = extract_attacks(waves[source], sr, frames, source, beats, pulses)
+        del frames
+        for hit in hits:
+            i = int(hit["onset_s"])
+            if i < len(sources) and sources[i] == source:
+                attacks.append({**hit, "source": source})
+        if cache is not None:
+            if source != "guitar":
+                raw = [n for n in raw if n["pitch"] >= 52]
+            cache[source] = postprocess_notes(raw, mode="LEAD", cfg=cfg)
+
+    pulses = combine_pulses(pulses)
+    if not attacks and not pulses:
+        return {}
+    attacks.sort(key=lambda a: a["onset_s"])
+    primary = max(MELODIC_INST_STEMS, key=sources.count)
+    return {"primary_source": primary, "attacks": attacks, "pulses": pulses}
 
 
 def _find_non_vocal_gaps(vocal_notes: list[dict], total_dur_s: float, min_gap_s: float = 2.4) -> list[tuple[float, float]]:
@@ -139,6 +192,7 @@ def select_and_transcribe(
     stems_dir: Path,
     job_dir: Path,
     prefer_mode: str = "auto",
+    beats: list[float] | None = None,
 ) -> dict:
     """根据分离音轨特征与用户偏好选择最佳扒谱策略并输出音符、前奏 Riff 与伴奏律动特征。"""
     cfg = load_config()
@@ -181,6 +235,7 @@ def select_and_transcribe(
             mode = "LEAD"
 
     accompaniment_groove = _analyze_accompaniment_groove(stem_waves, ratios, analysis_sr)
+    follow = cfg["guitar"].get("follow_accompaniment", True)
     notes: list[dict] = []
     tab_source = "guitar"
 
@@ -189,7 +244,16 @@ def select_and_transcribe(
         target_wav = guitar_wav if (guitar_wav.exists() and ratios.get("guitar", 0.0) > 0.03) else (job_dir / "input.wav")
         tab_source = "guitar" if target_wav == guitar_wav else "mix"
         print(f"[S3] 采用【原版吉他声部模式】，音源: {tab_source} (吉他能量占比 {ratios.get('guitar', 0):.1%})", flush=True)
-        notes = transcribe_track(target_wav, mode="ORIGINAL")
+        if follow and tab_source == "guitar":
+            tc = cfg["transcription"]
+            raw, frames = predict_instrument(target_wav, tc)
+            attacks = extract_attacks(stem_waves["guitar"], analysis_sr, frames, "guitar")
+            notes = restore_plucked_notes(
+                postprocess_notes(raw, mode="ORIGINAL", cfg=tc), attacks, int(tc.get("max_polyphony_original", 4))
+            )
+            del frames
+        else:
+            notes = transcribe_track(target_wav, mode="ORIGINAL")
     else:
         has_vocals = ratios.get("vocals", 0.0) >= vocals_active_min and (stems_dir / "vocals.wav").exists()
         vocal_notes: list[dict] = []
@@ -202,11 +266,17 @@ def select_and_transcribe(
         best_inst = max(MELODIC_INST_STEMS, key=lambda s: ratios.get(s, 0.0))
         gaps = _find_non_vocal_gaps(vocal_notes, total_dur_s, min_gap_s=2.4)
         inst_notes_filled: list[dict] = []
+        stem_note_cache: dict[str, list[dict]] = {}
+        if follow:
+            weak_guitar = ratios["guitar"] < 0.18
+            accompaniment_groove.update(_measure_accompaniment(
+                stem_waves, analysis_sr, stems_dir, cfg["transcription"], stem_note_cache if gaps else None,
+                np.asarray(beats) if weak_guitar and beats is not None else None,
+            ))
 
         if gaps:
             # 按每个前奏/间奏区间独立挑选真正主导的单一乐器轨（优先纯净 guitar，其次 piano，最后 other），
             # 彻底避免三轨混音后高音弦乐 Pad 掩盖中音区真实的木吉他前奏 Riff！
-            stem_note_cache: dict[str, list[dict]] = {}
             vocal_med = float(np.median([v["pitch"] for v in vocal_notes])) if vocal_notes else 64.0
 
             for g0, g1 in gaps:
@@ -235,16 +305,9 @@ def select_and_transcribe(
                 if chosen_stem not in stem_note_cache:
                     stem_path = stems_dir / f"{chosen_stem}.wav"
                     cfg_inst = dict(cfg["transcription"])
-                    if chosen_stem == "guitar":
-                        # 保留吉他自然低音与分解内音（E2=82Hz 以上），提取双声部吉他引子 Riff
-                        cfg_inst["min_frequency_hz"] = 80.0
-                        raw_s = _run_basic_pitch_raw(stem_path, cfg_inst)
-                        # 用复音限幅保留前奏吉他最多 2 个同时发声的旋律+根音/内音，以及单音 Skyline 供主旋律参考
-                        stem_note_cache[chosen_stem] = postprocess_notes(raw_s, mode="LEAD", cfg=cfg_inst)
-                    else:
-                        cfg_inst["min_frequency_hz"] = 165.0
-                        raw_s = _run_basic_pitch_raw(stem_path, cfg_inst)
-                        stem_note_cache[chosen_stem] = postprocess_notes(raw_s, mode="LEAD", cfg=cfg_inst)
+                    cfg_inst["min_frequency_hz"] = 80.0 if chosen_stem == "guitar" else 165.0
+                    raw_s = _run_basic_pitch_raw(stem_path, cfg_inst)
+                    stem_note_cache[chosen_stem] = postprocess_notes(raw_s, mode="LEAD", cfg=cfg_inst)
 
                 seg_notes = [
                     dict(n)

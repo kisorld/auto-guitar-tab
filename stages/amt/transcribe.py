@@ -36,11 +36,13 @@ def basic_pitch_model():
     return Model(model_path)
 
 
-def _run_basic_pitch_raw(wav_path: Path, cfg: dict) -> list[dict]:
+def predict_instrument(wav_path: Path, cfg: dict) -> tuple[list[dict], dict[str, np.ndarray]]:
+    """Keep frame activations for accompaniment before melody extraction merges repeated notes."""
     model = basic_pitch_model()
     from basic_pitch.inference import predict
+    from basic_pitch.note_creation import model_frames_to_time
 
-    _, _, note_events = predict(
+    output, _, note_events = predict(
         wav_path,
         model_or_model_path=model,
         onset_threshold=float(cfg.get("onset_threshold", 0.52)),
@@ -61,7 +63,15 @@ def _run_basic_pitch_raw(wav_path: Path, cfg: dict) -> list[dict]:
                 "velocity": round(velocity, 4),
             }
         )
-    return raw_notes
+    return raw_notes, {
+        "time": model_frames_to_time(len(output["note"])),
+        "note": output["note"],
+        "onset": output["onset"],
+    }
+
+
+def _run_basic_pitch_raw(wav_path: Path, cfg: dict) -> list[dict]:
+    return predict_instrument(wav_path, cfg)[0]
 
 
 def transcribe_vocal_pyin(wav_path: Path, cfg: dict | None = None) -> list[dict]:
@@ -390,11 +400,13 @@ def _extract_skyline_melody(notes: list[dict], min_len_s: float) -> list[dict]:
         if not active:
             continue
         top = max(active, key=lambda n: (n["pitch"], n["velocity"]))
-        if segments and segments[-1]["pitch"] == top["pitch"] and abs(segments[-1]["offset_s"] - t0) < 1e-3:
-            is_new_attack = any(abs(n["onset_s"] - t0) < 1e-3 and n["pitch"] == top["pitch"] for n in active)
-            if not is_new_attack:
+        is_new_attack = any(abs(n["onset_s"] - t0) < 1e-3 and n["pitch"] == top["pitch"] for n in active)
+        if not is_new_attack:
+            if segments and segments[-1]["pitch"] == top["pitch"] and abs(segments[-1]["offset_s"] - t0) < 1e-3:
                 segments[-1]["offset_s"] = round(t1, 4)
-                continue
+            # Releasing a higher note may uncover a ringing bass string.
+            # That is not a new pluck (and can create a spurious final bar).
+            continue
         segments.append(
             {
                 "pitch": top["pitch"],

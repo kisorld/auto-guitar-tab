@@ -44,6 +44,7 @@ harmony:
   no_chord_threshold: 0.025       # 仅在真正静音段标无和弦，避免轻柔钢琴段漏标和弦
 
 guitar:
+  follow_accompaniment: true            # 弹唱跟随原曲伴奏，独奏保留重复拨弦。关闭后弹唱使用预设节奏型
   tuning_midi: [40, 45, 50, 55, 59, 64]  # 6弦->1弦: E2, A2, D3, G3, B3, E4
   max_fret: 12
   comfortable_max_midi: 72               # C5 (1弦8品，弹唱/单音旋律保持在中低把位更好按)

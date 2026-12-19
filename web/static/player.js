@@ -240,8 +240,11 @@
         select.replaceChildren(...score.masterBars.map((_, i) => new Option(String(i + 1), String(i))));
       }
       showRange();
-      el("total").textContent = format(score.masterBars.reduce((ms, bar) =>
-        ms + bar.timeSignatureNumerator * (4 / bar.timeSignatureDenominator) * 60000 / score.tempo, 0));
+      let tempo = score.tempo;
+      el("total").textContent = format(score.masterBars.reduce((ms, bar) => {
+        tempo = bar.tempoAutomation?.value || tempo;
+        return ms + bar.timeSignatureNumerator * (4 / bar.timeSignatureDenominator) * 60000 / tempo;
+      }, 0));
       selectTrack();
     });
     api.playerReady.on(ready);

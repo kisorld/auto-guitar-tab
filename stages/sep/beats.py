@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import sys
 import time
+from functools import cache
 from importlib.util import find_spec
 from pathlib import Path
 
@@ -14,7 +15,9 @@ if str(PROJECT_ROOT) not in sys.path:
 import librosa
 import numpy as np
 from scipy import signal as sp_signal
+from scipy.ndimage import gaussian_filter1d, uniform_filter1d
 
+from stages.sep import BEAT_GRID_VERSION
 from utils_io import read_wav_safe, save_json
 
 
@@ -402,6 +405,13 @@ def _beats_with_beat_this(y: np.ndarray, sr: int, allow_download: bool = False) 
     return np.asarray(beats, dtype=float), np.asarray(downbeats, dtype=float)
 
 
+def _rms_attacks(y: np.ndarray, sr: int) -> tuple[np.ndarray, np.ndarray, int]:
+    hop = max(1, round(sr / 100))
+    frames = y[:len(y) // hop * hop].reshape(-1, hop)
+    rms = np.sqrt(np.mean(frames ** 2, axis=1))
+    return rms, np.maximum(0, rms - np.pad(rms, (4, 0))[:-4]), hop
+
+
 def _regular_beat_grid(y: np.ndarray, sr: int, *, solo: bool = False) -> tuple[np.ndarray, np.ndarray] | None:
     """Fit a pulse to consistent attacks. Isolated guitar can have a silent lead-in.
 
@@ -409,14 +419,8 @@ def _regular_beat_grid(y: np.ndarray, sr: int, *, solo: bool = False) -> tuple[n
     Rising RMS measures only attacks. Reject variable-tempo or ambiguous input
     and leave the general case to the existing onset and chroma tracker.
     """
-    hop = max(1, round(sr / 100))
-    count = len(y) // hop
-    if count < 200:
-        return None
-    frames = y[: count * hop].reshape(count, hop)
-    rms = np.sqrt(np.mean(frames ** 2, axis=1))
-    attack = np.maximum(0, rms - np.pad(rms, (4, 0))[:-4])
-    if attack.max() < 1e-4:
+    rms, attack, hop = _rms_attacks(y, sr)
+    if len(attack) < 200 or attack.max() < 1e-4:
         return None
     peaks = sp_signal.find_peaks(np.pad(attack, (1, 1)), distance=15, prominence=attack.max() * 0.35)[0] - 1
     times = peaks * (hop / sr)
@@ -461,28 +465,174 @@ def _regular_beat_grid(y: np.ndarray, sr: int, *, solo: bool = False) -> tuple[n
     return beats, beats[::4]
 
 
-def _beats_with_librosa(y: np.ndarray, sr: int) -> tuple[np.ndarray, np.ndarray]:
+def _pulse_candidate(
+    values: np.ndarray, fps: float, tempi: np.ndarray, scores: np.ndarray, power: np.ndarray, prior_bpm: float,
+) -> int:
+    """Resolve competing beat divisions using repeated accents, not just the loudest subdivision."""
+    best = int(np.argmax(scores))
+    peaks = sp_signal.find_peaks(scores, height=0.5 * scores[best])[0]
+    # A single sequence of transients can be read as sixteenths, triplets
+    # or eighths. Compare how consistently the accents recur across bars.
+    smooth = gaussian_filter1d(values.astype(float), 0.018 * fps)
+    smooth -= smooth.mean()
+
+    @cache
+    def repetition(i: int) -> float:
+        similarity = []
+        for count in (4, 8):
+            lag = round(60 * fps * count / tempi[i])
+            if lag >= len(smooth) - fps:
+                continue
+            a, b = smooth[:-lag], smooth[lag:]
+            similarity.append(np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-8))
+        return float(np.mean(similarity)) if similarity else 0.0
+
+    # Half and double time share the same accents. Resolve these separately.
+    ratio = tempi[peaks] / tempi[best]
+    candidates = peaks[
+        (power[peaks, :4].max(axis=1) >= 0.30) & (abs(ratio - 2) > 0.04) & (abs(ratio - 0.5) > 0.01)
+    ]
+    if len(candidates):
+        alt = max(candidates, key=repetition)
+        if repetition(alt) > repetition(best) + 0.06:
+            best = int(alt)
+
+    for ratio in (0.5, 2.0):
+        target = tempi[best] * ratio
+        if abs(prior_bpm - target) > 0.04 * target:
+            continue
+        alt = int(np.argmin(abs(tempi - target)))
+        if abs(tempi[alt] - target) < 1 and scores[alt] >= 0.8 * scores[best]:
+            best = alt
+            break
+
+    # In dense sixteenth-note passages a fast eighth-note pulse can win
+    # even if the accents only line up every other bar at that speed.
+    if tempi[best] > 168 and power[best, 1] > 2 * max(power[best, 0], power[best, 2]):
+        half = int(np.argmin(abs(tempi - 0.5 * tempi[best])))
+        if repetition(half) > repetition(best) + 0.06:
+            return half
+
+    # Fast swing can be tracked at half speed. Only double it when the fast
+    # beat, its eighths and its triplets are all distinct from sixteenths.
+    double = int(np.argmin(abs(tempi - 2 * tempi[best])))
+    if abs(tempi[double] - 2 * tempi[best]) < 1 and scores[double] >= 0.75 * scores[best]:
+        fast = power[double]
+        distinct_beats = min(fast[:2]) > max(0.2, 0.5 * max(fast[:2]))
+        swing = fast[2] > max(0.2, 0.6 * max(fast[:2]), 2 * fast[3])
+        if distinct_beats and swing and repetition(double) > repetition(best) - 0.10:
+            best = double
+    return best
+
+
+def _stable_pulse(
+    envelope: np.ndarray, sr: int, hop: int, prior_bpm: float, *, starts_active: bool,
+) -> tuple[float, float, bool] | None:
+    """Fit a constant tempo only when the same pulse persists across the recording.
+
+    A frame-rounded median of 29 or 30 frames at 22050/512 Hz drifts by
+    seconds over a song. Compare the Fourier tempogram at the beat and its
+    subdivisions instead. Keep the local tracker for rubato and tempo changes.
+    """
+    fps = sr / hop
+    if len(envelope) < 8 * fps or fps < 36:
+        return None
+    ceiling = max(np.percentile(envelope, 98), 0.1 * envelope.max())
+    values = np.clip(envelope - np.median(envelope), 0, ceiling)
+    total = float(values.sum())
+    if total < 1e-5:
+        return None
+    n_fft = 1 << int(np.ceil(np.log2(16 * len(values))))
+    spectrum = np.fft.rfft(values, n_fft) / total
+    step = 60 * fps / n_fft
+    # All six partials must fit below the Nyquist frequency.
+    bins = np.arange(round(56 / step), round(min(201, fps * 4.95) / step))
+    tempi = bins * step
+    harmonics = np.array([1, 2, 3, 4, 6])
+    power = np.abs(spectrum[bins[:, None] * harmonics])
+    # Eighth, triplet and sixteenth subdivisions can each be stronger
+    # than the beat itself, particularly with a syncopated guitar part.
+    scores = power @ np.array([0.83, 1.0, 0.80, 0.62, 0.18])
+    scores *= np.exp(-0.5 * (np.log2(tempi / 105) / 1.3) ** 2)
+    scores *= 1 + 0.18 * np.exp(-0.5 * ((tempi / max(1, prior_bpm) - 1) / 0.06) ** 2)
+    if scores.max() < 0.50:
+        return None
+    best = _pulse_candidate(values, fps, tempi, scores, power, prior_bpm)
+    if scores[best] < 0.50 or power[best, :4].max() < 0.30:
+        return None
+
+    # Reject a loud section dominating an otherwise variable pulse. Project
+    # each window onto the strongest subdivision at the same phase.
+    pulse = bins[best] * harmonics[np.argmax(power[best, :4])]
+    angle = 2 * np.pi * pulse * np.arange(len(values)) / n_fft + np.angle(spectrum[pulse])
+    windows = np.array_split(np.arange(len(values)), max(3, round(len(values) / (8 * fps))))
+    agreement = [
+        np.average(np.cos(angle[w]), weights=values[w])
+        for w in windows if values[w].sum() >= 0.1 * total / len(windows)
+    ]
+    if len(agreement) < 3 or np.mean(np.array(agreement) > 0.15) < 0.8:
+        return None
+
+    bpm = float(tempi[best])
+    # Snap only if the difference stays below a small fraction of a beat
+    # throughout the clip. Longer songs may genuinely use fractional BPM.
+    if abs(bpm - round(bpm)) * len(values) / (60 * fps) < 0.12:
+        bpm = round(bpm)
+    period = 60 / bpm
+    phases = np.arange(128) / 128
+    components = spectrum[bins[best] * harmonics[:4]]
+    response = (np.exp(2j * np.pi * phases[:, None] * harmonics[:4]) @ components).real
+    # librosa's centered onset function peaks just after the physical attack.
+    offsets = (phases * period - 1.5 / fps + period / 2) % period - period / 2
+    if starts_active:
+        # A strong first sound helps disambiguate loud upstrokes on the offbeat.
+        response += 1.8 * np.exp(-0.5 * (offsets / 0.055) ** 2)
+    offset = float(offsets[np.argmax(response)])
+    if abs(offset) < 0.065:
+        offset = 0.0
+    triplet = power[best, 2] > max(0.22, 1.25 * power[best, 3])
+    return period, offset % period, bool(triplet)
+
+
+def _beats_with_librosa(y: np.ndarray, sr: int) -> tuple[np.ndarray, np.ndarray, bool]:
     regular = _regular_beat_grid(y, sr)
-    if regular is not None:
-        return regular
+    if regular is not None and len(y) < 12 * sr:
+        return regular[0], regular[1], False
     hop = 512
     onset_env = librosa.onset.onset_strength(y=y, sr=sr, hop_length=hop)
     tempo, beat_frames = librosa.beat.beat_track(onset_envelope=onset_env, sr=sr, hop_length=hop, start_bpm=96.0)
     if len(beat_frames) < 4:
+        if regular is not None:
+            return regular[0], regular[1], False
         t_val = float(np.atleast_1d(tempo)[0]) if tempo is not None else 96.0
         if t_val <= 0:
             t_val = 96.0
         period = 60.0 / t_val
         beats = np.arange(0.0, len(y) / sr + period, period)
-        return beats, beats[::4]
+        return beats, beats[::4], False
 
-    beat_frames = _maybe_halve_double_tempo(y, sr, beat_frames, onset_env)
-    beats = librosa.frames_to_time(beat_frames, sr=sr, hop_length=hop)
-    beat_frames = _maybe_halve_double_tempo(y, sr, beat_frames, onset_env)
-    beats = librosa.frames_to_time(beat_frames, sr=sr, hop_length=hop)
-    _, bar_indices, _ = _detect_meter_and_dynamic_downbeats(y, sr, beat_frames, onset_env)
-    downbeats = beats[bar_indices]
-    return beats, downbeats
+    prior = float(np.atleast_1d(tempo)[0])
+    active = bool(np.max(np.abs(y[:int(0.08 * sr)])) > 0.06 * np.max(np.abs(y)))
+    pulse = _stable_pulse(onset_env, sr, hop, prior, starts_active=active)
+    if pulse is None and len(y) >= 8 * sr:
+        # Muted notes and abrupt releases can dominate the spectral
+        # novelty curve. Cross-check a higher-rate rising energy envelope.
+        rms, _, rms_hop = _rms_attacks(y, sr)
+        smooth = np.sqrt(np.maximum(0, uniform_filter1d(rms.astype(float) ** 2, size=3)))
+        attack = np.maximum(0, smooth - np.pad(smooth, (3, 0))[:-3])
+        pulse = _stable_pulse(attack, sr, rms_hop, prior, starts_active=active)
+    if pulse is not None:
+        period, origin, triplet = pulse
+        beats = np.arange(origin, len(y) / sr, period)
+        beat_frames = np.round(beats * sr / hop + 1.5).astype(int)
+        _, bar_indices, _ = _detect_meter_and_dynamic_downbeats(y, sr, beat_frames, onset_env)
+    elif regular is not None:
+        return regular[0], regular[1], False
+    else:
+        beat_frames = _maybe_halve_double_tempo(y, sr, beat_frames, onset_env)
+        beats = librosa.frames_to_time(beat_frames, sr=sr, hop_length=hop)
+        _, bar_indices, triplet = _detect_meter_and_dynamic_downbeats(y, sr, beat_frames, onset_env)
+    return beats, beats[bar_indices], triplet
 
 
 def run_beat_analysis(input_wav: Path, out_json: Path, threads: int = 2) -> dict:
@@ -512,24 +662,7 @@ def run_beat_analysis(input_wav: Path, out_json: Path, threads: int = 2) -> dict
     except Exception as exc:
         backend = "librosa_enhanced"
         print(f"[S2] {exc}", flush=True)
-        regular = _regular_beat_grid(y, sr)
-        if regular is not None:
-            raw_beats, raw_downbeats = regular
-        else:
-            onset_env = librosa.onset.onset_strength(y=y, sr=sr, hop_length=hop)
-            tempo, beat_frames = librosa.beat.beat_track(onset_envelope=onset_env, sr=sr, hop_length=hop, start_bpm=96.0)
-            if len(beat_frames) < 4:
-                t_val = float(np.atleast_1d(tempo)[0]) if tempo is not None else 96.0
-                if t_val <= 0:
-                    t_val = 96.0
-                period = 60.0 / t_val
-                raw_beats = np.arange(0.0, len(y) / sr + period, period)
-                raw_downbeats = raw_beats[::4]
-            else:
-                beat_frames = _maybe_halve_double_tempo(y, sr, beat_frames, onset_env)
-                raw_beats = librosa.frames_to_time(beat_frames, sr=sr, hop_length=hop)
-                _, bar_indices, triplet_feel = _detect_meter_and_dynamic_downbeats(y, sr, beat_frames, onset_env)
-                raw_downbeats = raw_beats[bar_indices]
+        raw_beats, raw_downbeats, triplet_feel = _beats_with_librosa(y, sr)
 
     return _save_grid(raw_beats, raw_downbeats, duration_s, backend, t0, out_json, triplet_feel=triplet_feel)
 
@@ -550,6 +683,7 @@ def _save_grid(raw_beats, raw_downbeats, duration_s, backend, t0, out_json, *, t
     )
     elapsed = time.perf_counter() - t0
     result = {
+        "grid_version": BEAT_GRID_VERSION,
         "backend": backend,
         "duration_s": round(duration_s, 3),
         "bpm": bpm,

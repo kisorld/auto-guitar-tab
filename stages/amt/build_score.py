@@ -38,9 +38,21 @@ def build_score_json(
                 "velocity": round(float(n["velocity"]), 4),
                 "onset_beat": round(onset_b, 4),
                 "dur_beats": round(dur_b, 4),
+                **({"pluck": n["pluck"]} if "pluck" in n else {}),
                 "note_role": str(n.get("note_role", "vocal" if "vocals" in str(selection_info.get("tab_source", "")) else "inst")),
             }
         )
+
+    groove = dict(selection_info.get("accompaniment_groove") or {})
+    if groove.get("attacks"):
+        # Use the local beat intervals, not the song's average BPM. Keep
+        # sub-beat precision until the arranger knows the pickup and meter.
+        mapped = []
+        for hit in groove["attacks"]:
+            start, end = np.interp([hit["onset_s"], hit["offset_s"]], beats, beat_indices)
+            if end > start:
+                mapped.append({**hit, "onset_beat": round(float(start), 4), "end_beat": round(float(end), 4)})
+        groove["attacks"] = mapped
 
     role = "guitar" if selection_info["mode"] == "ORIGINAL" else "melody"
     score = {
@@ -57,7 +69,7 @@ def build_score_json(
             "bar_beat_starts": harmony_info.get("bar_beat_starts", []),
             "triplet_feel": bool(beats_info.get("triplet_feel", False)),
             "modulation": harmony_info.get("modulation"),
-            "accompaniment_groove": selection_info.get("accompaniment_groove", {}),
+            "accompaniment_groove": groove,
             "mode": selection_info["mode"],
             "tab_source": selection_info["tab_source"],
             "harmony_source": selection_info["harmony_source"],
