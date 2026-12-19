@@ -4,6 +4,7 @@
   const el = id => document.getElementById(id);
   const play = el("play");
   const track = el("track");
+  const guide = el("guide");
   const sound = el("sound");
   const seek = el("seek");
   const loop = el("loop");
@@ -18,6 +19,9 @@
   const label = text => { play.querySelector("span").textContent = text; };
   const format = ms => Math.floor(ms / 60000) + ":" + String(Math.floor(ms / 1000) % 60).padStart(2, "0");
   let api;
+  let visibleTracks = [];
+  let guideTrack = null;
+  let guideOn = false;
   let generation = 0;
   let current = -1;
   let scriptUrl;
@@ -67,13 +71,27 @@
     console.warn("无法播放吉他谱", error);
   }
 
+  function isSoloTrack(item) {
+    return Boolean(item && /指弹独奏|原版吉他/.test(item.name));
+  }
+
+  function updateGuideButton() {
+    if (!guide) return;
+    guide.hidden = !guideTrack;
+    guide.setAttribute("aria-pressed", String(Boolean(guideTrack && guideOn)));
+  }
+
   function selectTrack() {
-    if (!api.score) return;
-    const index = Number(track.value) || 0;
-    api.score.tracks.forEach((item, i) => {
-      api.changeTrackMute([item], i !== index);
-      api.changeTrackSolo([item], i === index);
+    if (!api.score || !visibleTracks.length) return;
+    const index = Math.min(visibleTracks.length - 1, Math.max(0, Number(track.value) || 0));
+    const active = visibleTracks[index];
+    const withGuide = Boolean(guideTrack && guideOn);
+    api.score.tracks.forEach(item => {
+      const playItem = item === active || (withGuide && item === guideTrack);
+      api.changeTrackSolo([item], false);
+      api.changeTrackMute([item], !playItem);
     });
+    if (guideTrack) api.changeTrackVolume([guideTrack], 0.55);
   }
 
   async function getSound(kind) {
@@ -231,11 +249,16 @@
     api.renderStarted.on(rendering);
     api.postRenderFinished.on(rendered);
     api.scoreLoaded.on(score => {
-      track.replaceChildren(...score.tracks.map((item, i) => {
+      visibleTracks = score.tracks.filter(item => item.name !== "__guide__");
+      if (!visibleTracks.length) visibleTracks = score.tracks.slice();
+      guideTrack = score.tracks.find(item => item.name === "__guide__") || null;
+      track.replaceChildren(...visibleTracks.map((item, i) => {
         const text = item.name.split(/[（(\[]/)[0].trim() || ("音轨 " + (i + 1));
         return new Option(text, String(i));
       }));
-      track.disabled = score.tracks.length < 2;
+      track.disabled = visibleTracks.length < 2;
+      guideOn = Boolean(guideTrack && !isSoloTrack(visibleTracks[0]));
+      updateGuideButton();
       for (const select of [loopStart, loopEnd]) {
         select.replaceChildren(...score.masterBars.map((_, i) => new Option(String(i + 1), String(i))));
       }
@@ -273,9 +296,22 @@
     };
     track.onchange = () => {
       rendering();
-      api.renderTracks([api.score.tracks[Number(track.value)]]);
+      const active = visibleTracks[Number(track.value) || 0];
+      if (active) {
+        api.renderTracks([active]);
+        guideOn = Boolean(guideTrack && !isSoloTrack(active));
+        updateGuideButton();
+      }
       selectTrack();
     };
+    if (guide) {
+      guide.onclick = () => {
+        if (!guideTrack) return;
+        guideOn = !guideOn;
+        updateGuideButton();
+        selectTrack();
+      };
+    }
     function render() {
       rendering();
       api.settings.display.scale = compact.matches ? 0.85 : 1;

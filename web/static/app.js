@@ -55,8 +55,8 @@ function setupUpload(form) {
     const mode = form.elements.prefer_mode.value;
     $("#mode-description").textContent = ({
       auto: skip.checked ? "跳过分离时，智能识别将按纯吉他独奏处理。" : "根据人声和吉他占比，自动选择合适的谱型。",
-      lead: "为歌曲编配和弦、分解伴奏与主旋律参考。",
-      guitar: "保留吉他声部的旋律、节奏与多音指法。",
+      lead: "按原曲伴奏律动编配和弦、呼吸分解与副歌扫弦，支持导唱同播。",
+      guitar: "有人声歌曲编配主旋律+伴奏双声部指弹谱；纯吉他录音还原原版指法。",
     })[mode];
   }
 

@@ -5,7 +5,7 @@
     <div class="tags">
       {% if not offline and demo %}<span class="status done">示例曲谱</span>{% endif %}
       {% if summary.preview %}<span class="status running">快速预览</span>{% endif %}
-      <span>{{ "吉他独奏" if summary.mode == "ORIGINAL" else "吉他弹唱" }}</span>
+      <span>{{ "吉他独奏" if summary.mode == "ORIGINAL" else ("指弹独奏" if summary.mode == "FINGERSTYLE" else "吉他弹唱") }}</span>
       <span>{{ summary.bpm|round(1) }} BPM</span>
       <span>{{ summary.time_signature|join('/') }} 拍</span>
       <span>原调 {{ summary.original_key|replace(" major"," 大调")|replace(" minor"," 小调") }}</span>
@@ -85,6 +85,7 @@
   <div class="sheet-options">
     <h2>{{ icon("guitar",22) }}练习谱</h2>
     <label>音轨<select id="track" disabled aria-label="音轨"><option>加载中</option></select></label>
+    <button type="button" class="btn guide-toggle" id="guide" aria-pressed="false" title="弹唱伴奏时轻声叠加人声导唱旋律，方便对拍跟唱" hidden>{{ icon('mic',16) }}<span>导唱</span></button>
     <label>音源<select id="sound" aria-label="音源"><option value="steel">民谣钢弦</option><option value="nylon">古典尼龙弦</option></select></label>
     <label>谱面<select id="stave" aria-label="谱面"><option value="tab">六线谱</option><option value="both">五线谱 + 六线谱</option></select></label>
   </div>

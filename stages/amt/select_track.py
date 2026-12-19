@@ -1,9 +1,8 @@
-"""S3 智能选轨、独立前奏 Riff 提取与原曲伴奏律动特征分析模块：
-- 流行歌曲默认采用【弹唱/主旋律谱 (LEAD)】：
-  1. 有词段用 pYIN 提取干净人声旋律；
-  2. 前奏/间奏空白段按该区间主导乐器单独选轨（优先纯净 guitar.wav 或 piano.wav，拒绝三轨混音被高音弦乐掩盖吉他 Riff）；
-  3. 同步从分离后的 guitar.wav / 伴奏轨提取真实律动织体特征（16分分解慢摇、右手切音扫弦、摇滚闷音推进、柱式留白及真实吉他伴奏音符），供 S7 音频驱动编排使用。
-- 纯吉他独奏录音（或用户显式指定 guitar 模式）采用【原版吉他复音扒谱 (ORIGINAL)】。
+"""S3 智能选轨、独立前奏 Riff 提取与原曲多轨伴奏律动特征分析模块：
+- 流行歌曲支持：
+  1. 【弹唱谱 (LEAD)】：有词段用 pYIN 提取干净人声旋律（供导唱与换气留白加花分析），前奏/间奏提取双声部器乐引子，全曲从 guitar/piano/bass/drums 提取逐拍 16 分多频段伴奏律动与呼吸特征；
+  2. 【双声部指弹独奏 (FINGERSTYLE)】：有人声歌曲选择“独奏谱”时自动路由至此，融合人声主旋律与原曲伴奏律动编配单把吉他双声部指弹，拒绝裸扒带分离底噪的 guitar.wav。
+- 纯吉他无词录音（或开启跳过分离）采用【原版吉他复音扒谱 (ORIGINAL)】。
 """
 from __future__ import annotations
 
@@ -53,12 +52,185 @@ def _find_non_vocal_gaps(vocal_notes: list[dict], total_dur_s: float, min_gap_s:
     return gaps
 
 
+def _band_envelopes(
+    y: np.ndarray,
+    sr: int,
+    low_hz: float | None,
+    high_hz: float | None,
+    hop: int = 256,
+) -> tuple[np.ndarray, np.ndarray]:
+    """计算指定频段的帧级 RMS 包络与半波整流起音冲击包络（纯向量运算，零额外推理耗时）。"""
+    if len(y) < hop * 4:
+        z = np.zeros(1, dtype=np.float32)
+        return z, z
+    nyq = 0.5 * float(sr)
+    if low_hz is None and high_hz is not None:
+        wn = min(0.94, float(high_hz) / nyq)
+        sos = sp_signal.butter(3, wn, btype="low", output="sos")
+    elif low_hz is not None and high_hz is None:
+        wn = max(0.01, min(0.94, float(low_hz) / nyq))
+        sos = sp_signal.butter(3, wn, btype="high", output="sos")
+    elif low_hz is not None and high_hz is not None:
+        w0 = max(0.01, min(0.90, float(low_hz) / nyq))
+        w1 = max(w0 + 0.02, min(0.95, float(high_hz) / nyq))
+        sos = sp_signal.butter(3, [w0, w1], btype="band", output="sos")
+    else:
+        sos = None
+
+    yf = sp_signal.sosfilt(sos, y).astype(np.float32) if sos is not None else y.astype(np.float32)
+    n_frames = max(1, len(yf) // hop)
+    frames = yf[: n_frames * hop].reshape(n_frames, hop)
+    rms = np.sqrt(np.mean(np.square(frames, dtype=np.float32), axis=1))
+    attack = np.maximum(0.0, rms - np.pad(rms, (2, 0))[:-2])
+    return rms, attack
+
+
+def _norm_env(arr: np.ndarray, pct: float = 95.0) -> np.ndarray:
+    if len(arr) == 0:
+        return arr
+    active = arr[arr > 1e-6]
+    scale = float(np.percentile(active, pct)) if len(active) >= 4 else float(np.max(arr))
+    if scale <= 1e-6:
+        return np.zeros_like(arr, dtype=np.float32)
+    return np.clip(arr / scale, 0.0, 1.5).astype(np.float32)
+
+
+def _extract_beat_groove_profiles(
+    stem_waves: dict[str, np.ndarray],
+    drum_wave: np.ndarray,
+    sr: int,
+    beats: list[float] | None,
+) -> dict:
+    """按节拍提取 16 分亚拍的低/中/高三频段起音轮廓、和声延音度（柱式 vs 分解）与鼓组重拍特征。"""
+    if not beats or len(beats) < 4:
+        return {}
+
+    g_w = stem_waves.get("guitar", np.zeros(0, dtype=np.float32))
+    p_w = stem_waves.get("piano", np.zeros(0, dtype=np.float32))
+    b_w = stem_waves.get("bass", np.zeros(0, dtype=np.float32))
+    o_w = stem_waves.get("other", np.zeros(0, dtype=np.float32))
+
+    max_len = max((len(w) for w in (g_w, p_w, b_w, o_w, drum_wave)), default=0)
+    if max_len < sr:
+        return {}
+
+    harm_mix = np.zeros(max_len, dtype=np.float32)
+    if len(g_w):
+        harm_mix[: len(g_w)] += 1.25 * g_w
+    if len(p_w):
+        harm_mix[: len(p_w)] += 1.10 * p_w
+    if len(o_w):
+        harm_mix[: len(o_w)] += 0.50 * o_w
+
+    low_source = np.zeros(max_len, dtype=np.float32)
+    if len(b_w):
+        low_source[: len(b_w)] += 1.15 * b_w
+    low_source += 0.55 * harm_mix
+
+    hop = 256
+    rms_harm, _ = _band_envelopes(harm_mix, sr, 90.0, 3800.0, hop=hop)
+    rms_low, atk_low = _band_envelopes(low_source, sr, None, 250.0, hop=hop)
+    _, atk_mid = _band_envelopes(harm_mix, sr, 250.0, 1150.0, hop=hop)
+    _, atk_high = _band_envelopes(harm_mix, sr, 1150.0, 3800.0, hop=hop)
+
+    rms_gtr, _ = _band_envelopes(g_w, sr, 100.0, 3800.0, hop=hop) if len(g_w) >= hop * 4 else (np.zeros_like(rms_harm), np.zeros_like(rms_harm))
+    if len(drum_wave) >= hop * 4:
+        rms_drum, _ = _band_envelopes(drum_wave, sr, 50.0, 4500.0, hop=hop)
+        _, atk_snare = _band_envelopes(drum_wave, sr, 420.0, 4000.0, hop=hop)
+    else:
+        rms_drum = np.zeros_like(rms_harm)
+        atk_snare = np.zeros_like(rms_harm)
+
+    n_harm_rms = _norm_env(rms_harm + 0.45 * rms_low, 94.0)
+    n_atk_low = _norm_env(atk_low, 95.0)
+    n_atk_mid = _norm_env(atk_mid, 95.0)
+    n_atk_high = _norm_env(atk_high, 95.0)
+    n_drum = _norm_env(rms_drum, 94.0)
+    n_snare = _norm_env(atk_snare, 96.0)
+
+    n_f = len(n_harm_rms)
+    beat_arr = np.asarray(beats, dtype=float)
+    beat_rms_list: list[float] = []
+    beat_sustain_list: list[float] = []
+    beat_drum_list: list[float] = []
+    beat_snare_list: list[float] = []
+    beat_gtr_share_list: list[float] = []
+    sub16_bass: list[list[float]] = []
+    sub16_mid: list[list[float]] = []
+    sub16_high: list[list[float]] = []
+
+    for i in range(len(beat_arr) - 1):
+        t0, t1 = float(beat_arr[i]), float(beat_arr[i + 1])
+        if t1 <= t0 + 0.04:
+            beat_rms_list.append(0.0)
+            beat_sustain_list.append(0.5)
+            beat_drum_list.append(0.0)
+            beat_snare_list.append(0.0)
+            beat_gtr_share_list.append(0.0)
+            sub16_bass.append([0.0, 0.0, 0.0, 0.0])
+            sub16_mid.append([0.0, 0.0, 0.0, 0.0])
+            sub16_high.append([0.0, 0.0, 0.0, 0.0])
+            continue
+
+        f0 = max(0, min(n_f - 1, int(round(t0 * sr / hop))))
+        f1 = max(f0 + 1, min(n_f, int(round(t1 * sr / hop))))
+
+        b_rms = float(np.mean(n_harm_rms[f0:f1]))
+        raw_seg = rms_harm[f0:f1]
+        peak_h = float(np.max(raw_seg)) if len(raw_seg) else 0.0
+        tail_slice = raw_seg[max(0, len(raw_seg) - max(1, len(raw_seg) // 3)) :]
+        tail_h = float(np.mean(tail_slice)) if len(tail_slice) else 0.0
+        sustain = float(np.clip(tail_h / (peak_h + 1e-7), 0.0, 1.0)) if peak_h > 1e-5 else 0.5
+
+        d_val = float(np.mean(n_drum[f0 : min(len(n_drum), f1)])) if f0 < len(n_drum) else 0.0
+        sn_end = min(len(n_snare), f0 + max(2, (f1 - f0) // 2))
+        sn_val = float(np.max(n_snare[max(0, f0 - 1) : sn_end])) if f0 < len(n_snare) else 0.0
+
+        g_seg = float(np.mean(rms_gtr[f0 : min(len(rms_gtr), f1)])) if f0 < len(rms_gtr) else 0.0
+        h_seg = float(np.mean(rms_harm[f0:f1])) + 1e-7
+        g_share = float(np.clip((1.25 * g_seg) / h_seg, 0.0, 1.0))
+
+        sb_b, sb_m, sb_h = [], [], []
+        dt_sub = (t1 - t0) / 4.0
+        for s_idx in range(4):
+            sf0 = max(0, min(n_f - 1, int(round((t0 + s_idx * dt_sub) * sr / hop))))
+            sf1 = max(sf0 + 1, min(n_f, int(round((t0 + (s_idx + 1) * dt_sub) * sr / hop))))
+            # 首亚拍允许向前看 1 帧捕获轻微抢拍拨弦
+            sf0_pad = max(0, sf0 - 1) if s_idx == 0 else sf0
+            sb_b.append(round(float(np.max(n_atk_low[sf0_pad:sf1])), 3))
+            sb_m.append(round(float(np.max(n_atk_mid[sf0_pad:sf1])), 3))
+            sb_h.append(round(float(np.max(n_atk_high[sf0_pad:sf1])), 3))
+
+        beat_rms_list.append(round(b_rms, 3))
+        beat_sustain_list.append(round(sustain, 3))
+        beat_drum_list.append(round(d_val, 3))
+        beat_snare_list.append(round(sn_val, 3))
+        beat_gtr_share_list.append(round(g_share, 3))
+        sub16_bass.append(sb_b)
+        sub16_mid.append(sb_m)
+        sub16_high.append(sb_h)
+
+    return {
+        "beat_rms": beat_rms_list,
+        "beat_sustain": beat_sustain_list,
+        "beat_drum": beat_drum_list,
+        "beat_snare": beat_snare_list,
+        "beat_guitar_share": beat_gtr_share_list,
+        "sub16_bass": sub16_bass,
+        "sub16_mid": sub16_mid,
+        "sub16_high": sub16_high,
+    }
+
+
 def _analyze_accompaniment_groove(
     stem_waves: dict[str, np.ndarray],
     ratios: dict[str, float],
     sr: int,
+    *,
+    beats: list[float] | None = None,
+    drum_wave: np.ndarray | None = None,
 ) -> dict:
-    """分析分离后原曲 guitar.wav / piano.wav 的真实伴奏律动织体特征（零额外深度学习开销，纯信号包络提取）。"""
+    """分析分离后原曲 guitar / piano / bass / drums 的真实伴奏律动织体与逐拍呼吸特征。"""
     g_wave = stem_waves.get("guitar", np.zeros(0, dtype=np.float32))
     p_wave = stem_waves.get("piano", np.zeros(0, dtype=np.float32))
     guitar_ratio = float(ratios.get("guitar", 0.0))
@@ -125,7 +297,7 @@ def _analyze_accompaniment_groove(
     else:
         rec_style = "default"
 
-    return {
+    base_result = {
         "primary_source": primary_source,
         "guitar_prominent": guitar_prominent,
         "attack_rate_hz": round(attack_rate, 3),
@@ -133,12 +305,19 @@ def _analyze_accompaniment_groove(
         "palm_mute_ratio": round(fast_decay_share, 3),
         "recommended_style": rec_style,
     }
+    d_wave = drum_wave if drum_wave is not None else np.zeros(0, dtype=np.float32)
+    beat_profiles = _extract_beat_groove_profiles(stem_waves, d_wave, sr, beats)
+    if beat_profiles:
+        base_result["beat_profiles"] = beat_profiles
+    return base_result
 
 
 def select_and_transcribe(
     stems_dir: Path,
     job_dir: Path,
     prefer_mode: str = "auto",
+    *,
+    beats: list[float] | None = None,
 ) -> dict:
     """根据分离音轨特征与用户偏好选择最佳扒谱策略并输出音符、前奏 Riff 与伴奏律动特征。"""
     cfg = load_config()
@@ -161,6 +340,9 @@ def select_and_transcribe(
             stem_waves[name] = np.zeros(0, dtype=np.float32)
             energies[name] = 0.0
 
+    drums_path = stems_dir / "drums.wav"
+    drum_wave = read_wav_safe(drums_path, target_sr=analysis_sr, mono=True)[0] if drums_path.exists() else np.zeros(0, dtype=np.float32)
+
     total_energy = sum(energies.values()) + 1e-9
     ratios = {k: round(v / total_energy, 4) for k, v in energies.items()}
     max_len = max((len(v) for v in stem_waves.values()), default=0)
@@ -169,9 +351,11 @@ def select_and_transcribe(
     solo_guitar_min = float(sel_cfg.get("solo_guitar_energy_ratio_min", 0.45))
     solo_vocal_max = float(sel_cfg.get("solo_guitar_max_vocal_ratio", 0.08))
     vocals_active_min = float(sel_cfg.get("vocals_active_ratio_min", 0.08))
+    has_vocals = ratios.get("vocals", 0.0) >= vocals_active_min and (stems_dir / "vocals.wav").exists()
 
     if prefer_mode == "guitar":
-        mode = "ORIGINAL"
+        # 有人声流行歌曲点“独奏谱”时路由至单把吉他双声部指弹编配；仅纯吉他/无词器乐录音才走原版逐音扒谱
+        mode = "FINGERSTYLE" if has_vocals else "ORIGINAL"
     elif prefer_mode == "lead":
         mode = "LEAD"
     else:
@@ -180,8 +364,15 @@ def select_and_transcribe(
         else:
             mode = "LEAD"
 
-    accompaniment_groove = _analyze_accompaniment_groove(stem_waves, ratios, analysis_sr)
+    accompaniment_groove = _analyze_accompaniment_groove(
+        stem_waves,
+        ratios,
+        analysis_sr,
+        beats=beats,
+        drum_wave=drum_wave,
+    )
     notes: list[dict] = []
+    intro_poly_notes: list[dict] = []
     tab_source = "guitar"
 
     if mode == "ORIGINAL":
@@ -191,10 +382,10 @@ def select_and_transcribe(
         print(f"[S3] 采用【原版吉他声部模式】，音源: {tab_source} (吉他能量占比 {ratios.get('guitar', 0):.1%})", flush=True)
         notes = transcribe_track(target_wav, mode="ORIGINAL")
     else:
-        has_vocals = ratios.get("vocals", 0.0) >= vocals_active_min and (stems_dir / "vocals.wav").exists()
         vocal_notes: list[dict] = []
         if has_vocals:
-            print(f"[S3] 采用【弹唱+主旋律模式】：使用 pYIN 提取人声主旋律 (人声占比 {ratios['vocals']:.1%})...", flush=True)
+            mode_label = "双声部指弹独奏模式" if mode == "FINGERSTYLE" else "弹唱+原曲律动伴奏模式"
+            print(f"[S3] 采用【{mode_label}】：使用 pYIN 提取人声主旋律 (人声占比 {ratios['vocals']:.1%})...", flush=True)
             vocal_notes = transcribe_vocal_pyin(stems_dir / "vocals.wav")
             for vn in vocal_notes:
                 vn["note_role"] = "vocal"
@@ -239,8 +430,10 @@ def select_and_transcribe(
                         # 保留吉他自然低音与分解内音（E2=82Hz 以上），提取双声部吉他引子 Riff
                         cfg_inst["min_frequency_hz"] = 80.0
                         raw_s = _run_basic_pitch_raw(stem_path, cfg_inst)
-                        # 用复音限幅保留前奏吉他最多 2 个同时发声的旋律+根音/内音，以及单音 Skyline 供主旋律参考
                         stem_note_cache[chosen_stem] = postprocess_notes(raw_s, mode="LEAD", cfg=cfg_inst)
+                        stem_note_cache["guitar_poly2"] = postprocess_notes(
+                            raw_s, mode="ORIGINAL", cfg={**cfg_inst, "max_polyphony_original": 2}
+                        )
                     else:
                         cfg_inst["min_frequency_hz"] = 165.0
                         raw_s = _run_basic_pitch_raw(stem_path, cfg_inst)
@@ -251,6 +444,13 @@ def select_and_transcribe(
                     for n in stem_note_cache[chosen_stem]
                     if n["onset_s"] >= g0 - 0.05 and n["offset_s"] <= g1 + 0.12
                 ]
+                if chosen_stem == "guitar" and "guitar_poly2" in stem_note_cache:
+                    poly_seg = [
+                        {**dict(n), "note_role": "inst_poly", "inst_source": "guitar"}
+                        for n in stem_note_cache["guitar_poly2"]
+                        if n["onset_s"] >= g0 - 0.05 and n["offset_s"] <= g1 + 0.12
+                    ]
+                    intro_poly_notes.extend(poly_seg)
                 for sn in seg_notes:
                     sn["note_role"] = "inst"
                     sn["inst_source"] = chosen_stem
@@ -311,6 +511,7 @@ def select_and_transcribe(
         "harmony_source": harmony_source,
         "energy_ratios": ratios,
         "accompaniment_groove": accompaniment_groove,
+        "intro_poly_notes": intro_poly_notes,
         "note_count": len(notes),
         "harmony_wav": str(harmony_wav_path),
         "bass_wav": str(bass_wav) if (bass_wav.exists() and ratios.get("bass", 0.0) >= 0.02) else None,

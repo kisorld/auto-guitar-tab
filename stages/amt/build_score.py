@@ -42,6 +42,22 @@ def build_score_json(
             }
         )
 
+    mapped_intro_poly = []
+    for n in selection_info.get("intro_poly_notes") or []:
+        onset_b = float(np.interp(n["onset_s"], beats, beat_indices))
+        offset_b = float(np.interp(n["offset_s"], beats, beat_indices))
+        mapped_intro_poly.append(
+            {
+                "pitch": int(n["pitch"]),
+                "onset_s": round(float(n["onset_s"]), 4),
+                "offset_s": round(float(n["offset_s"]), 4),
+                "velocity": round(float(n["velocity"]), 4),
+                "onset_beat": round(onset_b, 4),
+                "dur_beats": round(max(0.125, offset_b - onset_b), 4),
+                "note_role": "inst",
+            }
+        )
+
     role = "guitar" if selection_info["mode"] == "ORIGINAL" else "melody"
     score = {
         "meta": {
@@ -58,6 +74,7 @@ def build_score_json(
             "triplet_feel": bool(beats_info.get("triplet_feel", False)),
             "modulation": harmony_info.get("modulation"),
             "accompaniment_groove": selection_info.get("accompaniment_groove", {}),
+            "intro_poly_notes": mapped_intro_poly,
             "mode": selection_info["mode"],
             "tab_source": selection_info["tab_source"],
             "harmony_source": selection_info["harmony_source"],

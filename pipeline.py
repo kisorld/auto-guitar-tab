@@ -52,7 +52,11 @@ def _format_chord_grid_text(arranged: dict) -> str:
     diags = arranged.get("chord_diagrams", [])
     grips_line = "  ".join(f"{d['name']}({d['grip_text']})" for d in diags) if diags else "标准开放和弦"
     p_guide = meta.get("practice_guide", {})
-    mode = "吉他独奏谱" if meta["mode"] == "ORIGINAL" else "吉他弹唱练习谱"
+    mode = (
+        "吉他独奏谱"
+        if meta["mode"] == "ORIGINAL"
+        else ("双声部指弹独奏谱" if meta["mode"] == "FINGERSTYLE" else "吉他弹唱练习谱")
+    )
     header = [
         f"曲名: {meta['title']}  [{mode}]",
         f"原调: {meta['original_key']}  |  弹奏指法: {capo_line}  |  速度: {meta['bpm']} BPM ({meta['time_signature'][0]}/{meta['time_signature'][1]})",
@@ -354,8 +358,13 @@ def run_pipeline(
     save_json(job_dir / "beats.json", beats_info)
 
     effective_mode = "guitar" if skip_separation and prefer_mode == "auto" else prefer_mode
-    report(65, "正在提取旋律与音符…")
-    selection_info = select_and_transcribe(cached_stems_dir, job_dir, prefer_mode=effective_mode)
+    report(65, "正在提取旋律、伴奏律动与音符…")
+    selection_info = select_and_transcribe(
+        cached_stems_dir,
+        job_dir,
+        prefer_mode=effective_mode,
+        beats=beats_info.get("beats"),
+    )
     notes = load_json(job_dir / "notes.json")
     if not notes and selection_info["mode"] == "ORIGINAL":
         raise AudioInputError("未识别到可用的吉他音符，请尝试弹唱模式或更清晰的录音。")
@@ -369,7 +378,7 @@ def run_pipeline(
         downbeats=beats_info["downbeats"],
         beats_per_bar=int(beats_info["time_signature"][0]),
         bass_wav=bass_wav_p,
-        reduce_high_melody=selection_info["mode"] == "LEAD"
+        reduce_high_melody=selection_info["mode"] in ("LEAD", "FINGERSTYLE")
         and selection_info["harmony_source"] == "accompaniment_mix",
     )
 
@@ -464,7 +473,7 @@ def main() -> None:
     print("\n================ 出谱摘要 ================")
     print(f"曲名       : {summary['title']}")
     print(
-        f"扒谱模式   : {'原版吉他声部' if summary['mode'] == 'ORIGINAL' else '弹唱和弦 + 主旋律 (' + summary['tab_source'] + ')'}"
+        f"扒谱模式   : {'原版吉他声部' if summary['mode'] == 'ORIGINAL' else ('双声部指弹独奏 (' + summary['tab_source'] + ')' if summary['mode'] == 'FINGERSTYLE' else '原曲律动弹唱谱 (' + summary['tab_source'] + ')')}"
     )
     print(f"原曲调性   : {summary['original_key']}  |  BPM: {summary['bpm']}")
     print(

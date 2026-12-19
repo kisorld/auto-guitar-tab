@@ -14,11 +14,35 @@ from pathlib import Path
 import numpy as np
 
 RATE = 24000
+GUIDE_RATE = 16000
 ROOTS = range(36, 88, 3)
+GUIDE_ROOTS = range(48, 88, 4)
 FILES = {
     "steel": "studio_acoustic_steel_hd.sf2",
     "nylon": "studio_classical_nylon_hd.sf2",
 }
+
+
+def guide_flute(note: int) -> bytes:
+    """Soft, sustained woodwind/flute tone for optional vocal guide melody playback."""
+    rng = np.random.default_rng(9100 + note)
+    f0 = 440 * 2 ** ((note - 69) / 12)
+    length = 2.0
+    t = np.arange(round(GUIDE_RATE * length)) / GUIDE_RATE
+    vib = 1.0 + 0.0022 * np.sin(2 * np.pi * 5.2 * t)
+    phase = 2 * np.pi * f0 * np.cumsum(vib) / GUIDE_RATE
+    wave = (
+        1.0 * np.sin(phase)
+        + 0.24 * np.sin(2 * phase + 0.3)
+        + 0.06 * np.sin(3 * phase + 0.7)
+    )
+    # Gentle breath attack and warm sustained decay
+    breath = rng.normal(size=len(t)) * 0.018 * np.exp(-t * 14.0)
+    env = (1.0 - np.exp(-t * 36.0)) * np.exp(-t * 0.62) * np.minimum(1.0, (length - t) / 0.12)
+    wave = (wave + breath) * env
+    peak = float(np.max(np.abs(wave))) or 1.0
+    wave *= 0.22 / peak
+    return (wave * 32767).round().astype("<i2").tobytes()
 
 
 def pluck(note: int, steel: bool) -> bytes:
@@ -70,6 +94,10 @@ def soundfont(kind: str) -> bytes:
     )
     pcm = bytearray()
     samples, bags, generators = bytearray(), bytearray(), bytearray()
+    sample_idx = 0
+
+    # Instrument 0: Acoustic Guitar (steel or nylon)
+    guitar_bag_start = 0
     for index, root in enumerate(ROOTS):
         start = len(pcm) // 2
         pcm.extend(pluck(root, kind == "steel"))
@@ -78,7 +106,7 @@ def soundfont(kind: str) -> bytes:
         samples.extend(
             struct.pack(
                 "<20sIIIIIBbHH",
-                name + str(root).encode(),
+                (name + str(root).encode()).ljust(20, b"\0")[:20],
                 start,
                 end,
                 start + 8,
@@ -94,24 +122,63 @@ def soundfont(kind: str) -> bytes:
         high = 127 if index == len(ROOTS) - 1 else root + 1
         bags.extend(struct.pack("<HH", len(generators) // 4, 0))
         # keyRange, attackVolEnv, releaseVolEnv (timecents), terminal sampleID.
-        generators.extend(struct.pack("<HBBHhHhHH", 43, low, high, 34, -12000, 38, -2300, 53, index))
+        generators.extend(struct.pack("<HBBHhHhHH", 43, low, high, 34, -12000, 38, -2300, 53, sample_idx))
+        sample_idx += 1
+
+    # Instrument 1: Soft Guide Flute (MIDI Program 73) for optional vocal melody guide
+    guide_bag_start = len(bags) // 4
+    guide_roots = list(GUIDE_ROOTS)
+    for index, root in enumerate(guide_roots):
+        start = len(pcm) // 2
+        pcm.extend(guide_flute(root))
+        end = len(pcm) // 2
+        pcm.extend(bytes(46 * 2))
+        samples.extend(
+            struct.pack(
+                "<20sIIIIIBbHH",
+                (b"AGT Guide" + str(root).encode()).ljust(20, b"\0")[:20],
+                start,
+                end,
+                start + 8,
+                end - 8,
+                GUIDE_RATE,
+                root,
+                0,
+                0,
+                1,
+            )
+        )
+        low = 0 if index == 0 else root - 2
+        high = 127 if index == len(guide_roots) - 1 else root + 1
+        bags.extend(struct.pack("<HH", len(generators) // 4, 0))
+        generators.extend(struct.pack("<HBBHhHhHH", 43, low, high, 34, -8500, 38, -2800, 53, sample_idx))
+        sample_idx += 1
+
+    total_bags = len(bags) // 4
     bags.extend(struct.pack("<HH", len(generators) // 4, 0))
     generators.extend(bytes(4))
     samples.extend(b"EOS".ljust(46, b"\0"))
 
-    # Accept the two standard acoustic guitar MIDI programs plus program zero.
-    presets = [0, 24, 25]
+    # Presets: acoustic guitar programs (0, 24, 25 -> inst 0) + guide flute (73 -> inst 1)
+    preset_defs = [(name, 0, 0), (name, 24, 0), (name, 25, 0), (b"AGT Guide Flute", 73, 1)]
     phdr = b"".join(
-        struct.pack("<20sHHHIII", name, preset, 0, i, 0, 0, 0) for i, preset in enumerate(presets)
+        struct.pack("<20sHHHIII", p_name.ljust(20, b"\0")[:20], preset, 0, i, 0, 0, 0)
+        for i, (p_name, preset, _) in enumerate(preset_defs)
     )
-    phdr += struct.pack("<20sHHHIII", b"EOP", 0, 0, len(presets), 0, 0, 0)
+    phdr += struct.pack("<20sHHHIII", b"EOP".ljust(20, b"\0"), 0, 0, len(preset_defs), 0, 0, 0)
+    pgen = b"".join(struct.pack("<HH", 41, inst_id) for _, _, inst_id in preset_defs) + bytes(4)
+    inst = (
+        struct.pack("<20sH", name.ljust(20, b"\0")[:20], guitar_bag_start)
+        + struct.pack("<20sH", b"AGT Guide Flute".ljust(20, b"\0"), guide_bag_start)
+        + struct.pack("<20sH", b"EOI".ljust(20, b"\0"), total_bags)
+    )
     tables = group(
         b"pdta",
         phdr=phdr,
-        pbag=b"".join(struct.pack("<HH", i, 0) for i in range(len(presets) + 1)),
+        pbag=b"".join(struct.pack("<HH", i, 0) for i in range(len(preset_defs) + 1)),
         pmod=bytes(10),
-        pgen=struct.pack("<HH", 41, 0) * len(presets) + bytes(4),
-        inst=struct.pack("<20sH20sH", name, 0, b"EOI", len(ROOTS)),
+        pgen=pgen,
+        inst=inst,
         ibag=bytes(bags),
         imod=bytes(10),
         igen=bytes(generators),

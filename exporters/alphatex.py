@@ -309,8 +309,10 @@ def export_alphatex(arranged: dict, out_path: Path | None = None) -> str:
 
     if meta["mode"] == "ORIGINAL":
         mode_cn = "原版吉他声部扒谱"
+    elif meta["mode"] == "FINGERSTYLE":
+        mode_cn = "双声部指弹独奏谱 (主旋律 + 原曲律动伴奏)"
     else:
-        mode_cn = "吉他弹唱谱 (前奏引子 + 主歌分解 + 副歌民谣扫弦)"
+        mode_cn = "原曲律动吉他弹唱谱 (前奏引子 + 呼吸伴奏 + 副歌扫弦)"
 
     capo_cn = (
         f"变调夹 Capo {capo} 品 · 按 {meta['shape_key']} 调指法"
@@ -349,6 +351,25 @@ def export_alphatex(arranged: dict, out_path: Path | None = None) -> str:
                 bar_specs=bar_specs,
                 initial_ts=(int(first_bar_ts[0]), int(first_bar_ts[1])),
                 section_markers=tr.get("section_markers") if idx_tr == 0 else None,
+            )
+        )
+
+    # 若存在人声主旋律导唱事件，追加隐藏导唱轨（使用内置柔和长笛音色，供看谱页一键同播对拍，不渲染到谱面）
+    guide_events = arranged.get("guide_events") or []
+    if guide_events:
+        lines.append('\\track "__guide__"')
+        lines.append("\\instrument flute")
+        lines.append("\\tuning E4 B3 G3 D3 A2 E2")
+        if capo > 0:
+            lines.append(f"\\capo {capo}")
+        lines.append(f"\\ts {int(first_bar_ts[0])} {int(first_bar_ts[1])}")
+        lines.extend(
+            _render_single_track_bars(
+                events=guide_events,
+                chords=[],
+                bar_specs=bar_specs,
+                initial_ts=(int(first_bar_ts[0]), int(first_bar_ts[1])),
+                section_markers=None,
             )
         )
 

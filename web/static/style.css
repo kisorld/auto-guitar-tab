@@ -391,6 +391,8 @@ details[open] > summary > svg:last-child { transform: rotate(180deg); }
 .sheet-options h2 { margin-right: auto; }
 .sheet-options label { color: var(--quiet); font-size: 13px; display: inline-flex; align-items: center; gap: 8px; }
 .sheet-options select, .transport select { color: var(--ink); min-height: 36px; padding: 0 10px; font-weight: 500; border-radius: 8px; }
+.guide-toggle { min-height: 36px; padding: 0 12px; font-size: 13px; border-radius: 8px; gap: 6px; }
+.guide-toggle[aria-pressed="true"] { background: var(--mint); color: var(--key); border-color: #8bbfac; }
 #notation { min-height: 245px; max-width: 100%; color: var(--ink); overflow-x: auto; }
 .at-cursor-bar { background: #64c2992b; }
 .at-cursor-beat { width: 3px; background: var(--key); }
