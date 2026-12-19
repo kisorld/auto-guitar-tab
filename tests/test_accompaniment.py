@@ -165,7 +165,14 @@ def test_capo_retains_the_actual_tonic_and_recurring_low_e():
     assert plan["capo"] == 0 and plan["shape_key"] == "E"
 
 
-def test_secondary_stem_needs_repeated_transients_and_cannot_replace_guitar():
+def _force_follow(monkeypatch):
+    config = load_config()
+    config["guitar"] = {**config["guitar"], "arrangement_mode": "follow", "follow_accompaniment": True}
+    monkeypatch.setattr("arrangers.guitar.load_config", lambda: config)
+
+
+def test_secondary_stem_needs_repeated_transients_and_cannot_replace_guitar(monkeypatch):
+    _force_follow(monkeypatch)
     times = np.arange(801) / 100
     flux = np.zeros_like(times)
     rms = np.ones_like(times) * 0.1
@@ -224,7 +231,8 @@ def test_local_beat_intervals_and_pickup(tmp_path):
     assert scale == 1 and [e["start_tick"] for e in bars[0]] == [14]
 
 
-def test_guitar_keeps_inversion_syncopation_mutes_and_rests():
+def test_guitar_keeps_inversion_syncopation_mutes_and_rests(monkeypatch):
+    _force_follow(monkeypatch)
     hits = [
         _hit(0, 52, 60, 67, strength=0.88, direction="bu"), _hit(0.1, 48, strength=0.2),
         _hit(0.75, 55, strength=0.32), _hit(1.5, dead=True),
@@ -265,7 +273,8 @@ def test_disabling_follow_ignores_saved_attack_metadata(monkeypatch):
     assert "source_bars" not in saved["meta"]["practice_guide"]
 
 
-def test_sustained_chord_and_silent_bar_do_not_trigger_a_new_pattern():
+def test_sustained_chord_and_silent_bar_do_not_trigger_a_new_pattern(monkeypatch):
+    _force_follow(monkeypatch)
     score = _score([_hit(0, 48, 55, 64, length=8)])
     score["chords"] = [{**score["chords"][0], "end_beat": 8}]
     tab = GuitarArranger().arrange(score)
@@ -276,7 +285,8 @@ def test_sustained_chord_and_silent_bar_do_not_trigger_a_new_pattern():
     assert len(GuitarArranger().arrange(score)["events"]) == 1
 
 
-def test_trailing_silence_is_trimmed_but_quiet_outro_is_kept():
+def test_trailing_silence_is_trimmed_but_quiet_outro_is_kept(monkeypatch):
+    _force_follow(monkeypatch)
     score = _score([_hit(0, 48), _hit(4, 45)])
     score["meta"].update(beats=[i * 0.6 for i in range(25)], bar_beat_starts=list(range(0, 25, 4)))
     assert GuitarArranger().arrange(score)["meta"]["num_bars"] == 2
@@ -320,7 +330,8 @@ def test_keyboard_dyad_keeps_interval_on_two_strings_after_capo():
         assert sorted(STANDARD_STRING_MIDI[p["string"]] + p["fret"] + 2 for p in event["positions"]) == expected
 
 
-def test_triplets_straight_sixteenths_and_rests_play_in_time(tmp_path):
+def test_triplets_straight_sixteenths_and_rests_play_in_time(tmp_path, monkeypatch):
+    _force_follow(monkeypatch)
     hits = [
         _hit(0, 48, length=1/3), _hit(2/3, 55, length=1/3), _hit(1 + 1/3, 60, length=1/3),
         _hit(1 + 2/3, 64, length=1/3), _hit(4, 45), _hit(4.25, 52), _hit(6.75, 57),

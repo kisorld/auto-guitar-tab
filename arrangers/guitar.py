@@ -1163,6 +1163,76 @@ def _accompaniment_bars(
     return bars, scale
 
 
+def _infer_macro_arrangement(
+    groove: dict,
+    sections: list[str],
+    specs: list[dict],
+    pickup: float,
+    beat_energy: list[float] | None,
+    base_style: str,
+    bpm: float,
+) -> dict:
+    """从原曲伴奏起音中只提炼宏观编配特征，不逐音硬翻译到弹唱谱。
+
+    返回：
+    - groove_style: 段落律动风格（percussive_chill / palm_mute_drive / sixteenth_flow / default）
+    - silent_bars: 真正静音的留白小节集合（避免强行扫弦破坏呼吸）
+    - allow_strum: 副歌是否适合打开扫弦层次
+    """
+    attacks = groove.get("attacks") or []
+    inferred_style = base_style or "default"
+
+    if inferred_style == "default" and attacks:
+        total = len(attacks)
+        dead_cnt = sum(1 for h in attacks if h.get("dead"))
+        pm_cnt = sum(1 for h in attacks if h.get("palm_mute"))
+        if dead_cnt >= 2 and dead_cnt / total >= 0.15:
+            inferred_style = "percussive_chill"
+        elif pm_cnt >= 3 and pm_cnt / total >= 0.25:
+            inferred_style = "palm_mute_drive"
+        elif bpm < 92.0 and total >= 8:
+            span_beats = max(1.0, max(float(h.get("onset_beat", 0.0)) for h in attacks) - min(float(h.get("onset_beat", 0.0)) for h in attacks) + 1.0)
+            density = total / span_beats
+            sixteenth_hits = sum(1 for h in attacks if abs((float(h.get("onset_beat", 0.0)) * 4) % 2 - 1.0) < 0.25)
+            if density >= 2.4 and sixteenth_hits / total >= 0.20:
+                inferred_style = "sixteenth_flow"
+
+    silent_bars: set[int] = set()
+    if beat_energy:
+        for sp in specs:
+            idx = int(sp["bar_idx"])
+            b0 = int(round(sp["start_tick"] / 4 - pickup))
+            b1 = int(round(sp["end_tick"] / 4 - pickup))
+            if 0 <= b0 < b1 <= len(beat_energy) and max(beat_energy[b0:b1]) < 0.008:
+                silent_bars.add(idx)
+
+    allow_strum = True
+    if "CHORUS" in sections and attacks:
+        chorus_attacks: list[dict] = []
+        chorus_beats = 0.0
+        starts = np.array([sp["start_tick"] for sp in specs])
+        for sp in specs:
+            idx = int(sp["bar_idx"])
+            if idx < len(sections) and sections[idx] == "CHORUS":
+                chorus_beats += max(1.0, (sp["end_tick"] - sp["start_tick"]) / 4.0)
+        for h in attacks:
+            pos = float(h.get("onset_beat", 0.0)) + pickup
+            b_idx = int(np.searchsorted(starts, 4 * pos, side="right")) - 1
+            if 0 <= b_idx < len(sections) and sections[b_idx] == "CHORUS":
+                chorus_attacks.append(h)
+        if chorus_beats >= 4.0 and chorus_attacks:
+            chorus_density = len(chorus_attacks) / chorus_beats
+            chorus_strength = float(np.mean([float(h.get("strength", 0.5)) for h in chorus_attacks]))
+            if chorus_density < 1.2 and chorus_strength < 0.48:
+                allow_strum = False
+
+    return {
+        "groove_style": inferred_style,
+        "silent_bars": silent_bars,
+        "allow_strum": allow_strum,
+    }
+
+
 def _tempo_tier(bpm: float) -> str:
     if bpm >= 106.0:
         return "upbeat"
@@ -1185,10 +1255,38 @@ def _render_intro_riff_bar(
     half_tick = b_start + bar_dur // 2
 
     riff_evs: list[dict] = []
+    # 若前奏第一个旋律音晚于小节首拍，先在小节开头铺一个和弦低音锚点，避免莫名其妙的开头休止
+    if ordered:
+        first_st = max(b_start, int(ordered[0]["start_tick"]))
+        if first_st > b_start:
+            ch_head = _chord_at_tick(
+                [{"start_tick": s0, "end_tick": s1, "name": cn} for s0, s1, cn in segs],
+                b_start,
+            ) or (segs[0][2] if segs else "")
+            voicing_head = get_chord_voicing(ch_head)
+            if voicing_head is not None:
+                bass_s, shape = voicing_head
+                riff_evs.append(
+                    {
+                        "start_tick": b_start,
+                        "dur_ticks": first_st - b_start,
+                        "positions": [{"string": bass_s, "fret": shape[bass_s], "let_ring": len(segs) == 1}],
+                        "dynamics": "mp",
+                        "brush_type": None,
+                        "brush_ticks": 0,
+                    }
+                )
+
     for idx, ev in enumerate(ordered):
         st = max(b_start, int(ev["start_tick"]))
         nxt_st = int(ordered[idx + 1]["start_tick"]) if (idx + 1 < len(ordered)) else b_end
-        dur = max(1, min(int(ev["dur_ticks"]), nxt_st - st, b_end - st))
+        slot_end = min(nxt_st, b_end)
+        dur = max(1, min(int(ev["dur_ticks"]), slot_end - st))
+        gap_after = slot_end - (st + dur)
+        # 短空隙 (< 4 ticks) 直接自然延音衔接，避免碎休止符；>= 4 ticks 用分解内音填充保持律动
+        if 0 < gap_after < 4:
+            dur = slot_end - st
+            gap_after = 0
         pos = [dict(p) for p in ev["positions"]]
         ch_here = _chord_at_tick(
             [{"start_tick": s0, "end_tick": s1, "name": cn} for s0, s1, cn in segs],
@@ -1227,8 +1325,7 @@ def _render_intro_riff_bar(
             }
         )
 
-        # 若前奏长音留白 >= 6 ticks，在旋律音下方轻补分解和弦内音维持前奏律动不断层
-        gap_after = min(nxt_st, b_end) - (st + dur)
+        # 若前奏长音留白 >= 4 ticks，在旋律音下方轻补分解和弦内音维持前奏律动不断层
         if gap_after >= 4 and voicing is not None:
             mel_pitch = min(STANDARD_STRING_MIDI[int(p["string"])] + int(p["fret"]) for p in pos)
             pseudo_chords = [{"start_tick": s0, "end_tick": s1, "name": cn} for s0, s1, cn in segs]
@@ -1703,6 +1800,58 @@ def _emit_strum_segment(
     ]
 
 
+def _fill_bar_chord_gaps(
+    segs: list[tuple[int, int, str]],
+    b_start: int,
+    b_end: int,
+    fallback_chord: str | None,
+) -> list[tuple[int, int, str]]:
+    """补齐弹唱小节内的和弦空隙，避免因为短暂识别空档产生莫名其妙的休止符。"""
+    if not segs:
+        if fallback_chord and get_chord_voicing(fallback_chord) is not None:
+            return [(b_start, b_end, fallback_chord)]
+        return []
+    filled: list[tuple[int, int, str]] = []
+    for s0, s1, cn in segs:
+        if not filled:
+            filled.append((b_start, s1, cn))
+        else:
+            prev0, prev1, prev_cn = filled[-1]
+            if s0 > prev1:
+                filled[-1] = (prev0, s0, prev_cn)
+            filled.append((s0, s1, cn))
+    last0, last1, last_cn = filled[-1]
+    if last1 < b_end:
+        filled[-1] = (last0, b_end, last_cn)
+    return filled
+
+
+def _smooth_accompaniment_continuity(
+    events: list[dict],
+    specs: list[dict],
+    silent_bars: set[int] | None = None,
+    source_indices: set[int] | None = None,
+) -> None:
+    """将同一伴奏小节内的微小空隙自然延音填满，保持连贯的弹唱律动。"""
+    if not events:
+        return
+    skip = (silent_bars or set()) | (source_indices or set())
+    by_bar: dict[int, list[dict]] = {}
+    for ev in events:
+        b_idx = _bar_index_for_tick(specs, int(ev["start_tick"]))
+        if 0 <= b_idx < len(specs) and b_idx not in skip:
+            by_bar.setdefault(b_idx, []).append(ev)
+    for b_idx, bar_evs in by_bar.items():
+        bar_evs.sort(key=lambda e: int(e["start_tick"]))
+        b_end = int(specs[b_idx]["end_tick"])
+        for i, ev in enumerate(bar_evs):
+            st = int(ev["start_tick"])
+            target_end = int(bar_evs[i + 1]["start_tick"]) if i + 1 < len(bar_evs) else b_end
+            cur_end = st + int(ev["dur_ticks"])
+            if cur_end < target_end and (i + 1 < len(bar_evs) or (target_end - cur_end) <= 4):
+                ev["dur_ticks"] = target_end - st
+
+
 def build_singing_practice_track(
     shaped_chords: list[dict],
     sections: list[str],
@@ -1717,6 +1866,7 @@ def build_singing_practice_track(
     modulation_bar: int | None = None,
     modulation_semitones: int = 0,
     source_indices: set[int] | None = None,
+    silent_bars: set[int] | None = None,
 ) -> tuple[list[dict], dict[int, tuple[str, str]]]:
     """构建贴合原曲前奏 Riff 与伴奏织体律动的【吉他弹唱谱】。"""
     tier = _tempo_tier(bpm)
@@ -1742,6 +1892,7 @@ def build_singing_practice_track(
     sec_local_idx = 0
     first_verse_seen = False
     is_current_first_verse = False
+    last_seen_chord: str | None = None
 
     for b in range(num_bars):
         b_start = specs[b]["start_tick"]
@@ -1785,9 +1936,18 @@ def build_singing_practice_track(
                 section_markers[b] = (section_markers[b][0], "跟随原曲伴奏")
             continue
 
+        if silent_bars and b in silent_bars:
+            if b in section_markers and b != modulation_bar:
+                section_markers[b] = (section_markers[b][0], "留白休止")
+            continue
+
         segs = _bar_chord_segments(shaped_chords, b_start, b_end)
+        # 在弹唱/编配模式下，用相邻或上一小节和弦无缝补齐小节内空隙，避免无意义休止符
+        if not source_indices:
+            segs = _fill_bar_chord_gaps(segs, b_start, b_end, last_seen_chord)
         if not segs:
             continue
+        last_seen_chord = segs[-1][2]
 
         # 小节内包含多个不同和弦时关闭跨拍持续 Let Ring，防止前半小节低音弦串入后半小节新和弦造成浑浊打架
         single_chord_bar = len(segs) == 1
@@ -1917,6 +2077,7 @@ def build_singing_practice_track(
             )
 
     events.sort(key=lambda e: e["start_tick"])
+    _smooth_accompaniment_continuity(events, specs, silent_bars=silent_bars, source_indices=source_indices)
     return events, section_markers
 
 
@@ -2193,7 +2354,13 @@ class GuitarArranger(BaseArranger):
 
         groove_info = meta.get("accompaniment_groove") or {}
         groove_style = str(groove_info.get("recommended_style", "default"))
-        follow = guitar_cfg.get("follow_accompaniment", True)
+        follow_flag = bool(guitar_cfg.get("follow_accompaniment", True))
+        raw_arr_mode = str(guitar_cfg.get("arrangement_mode", "")).strip().lower()
+        if raw_arr_mode in ("singable", "follow", "pattern"):
+            arr_mode = raw_arr_mode
+        else:
+            arr_mode = "follow" if follow_flag else "pattern"
+        follow = (arr_mode == "follow" and follow_flag) or mode == "ORIGINAL"
         attacks = groove_info.get("attacks", []) if follow else []
 
         if mode in ("LEAD", "ARRANGE"):
@@ -2450,14 +2617,34 @@ class GuitarArranger(BaseArranger):
         tier = _tempo_tier(bpm_val)
 
         accompaniment_bars = {}
+        silent_bars: set[int] = set()
+        chorus_allow_strum = True
         if mode in ("LEAD", "ARRANGE") and shaped_chords:
             max_span_val = int(guitar_cfg.get("max_hand_span", 4))
-            accompaniment_bars, scale = _accompaniment_bars(
-                groove_info, shaped_chords, bar_specs, pickup_shift_beats, capo, guitar_cfg,
-                bool(meta.get("triplet_feel")), meta.get("beat_energy"),
-            )
-            for idx in accompaniment_bars:
-                bar_chords[idx]["pattern_cn"] = "跟随原曲伴奏"
+            scale = 1
+            if arr_mode == "follow" and follow_flag:
+                accompaniment_bars, scale = _accompaniment_bars(
+                    groove_info, shaped_chords, bar_specs, pickup_shift_beats, capo, guitar_cfg,
+                    bool(meta.get("triplet_feel")), meta.get("beat_energy"),
+                )
+                for idx in accompaniment_bars:
+                    bar_chords[idx]["pattern_cn"] = "跟随原曲伴奏"
+            elif arr_mode == "singable":
+                macro = _infer_macro_arrangement(
+                    groove=groove_info,
+                    sections=sections,
+                    specs=bar_specs,
+                    pickup=pickup_shift_beats,
+                    beat_energy=meta.get("beat_energy"),
+                    base_style=groove_style,
+                    bpm=bpm_val,
+                )
+                groove_style = macro["groove_style"]
+                silent_bars = macro["silent_bars"]
+                chorus_allow_strum = macro["allow_strum"]
+                for idx in silent_bars:
+                    if 0 <= idx < len(bar_chords):
+                        bar_chords[idx]["pattern_cn"] = "留白休止"
             sing_strum_events, markers_main = build_singing_practice_track(
                 shaped_chords=shaped_chords,
                 sections=sections,
@@ -2465,8 +2652,9 @@ class GuitarArranger(BaseArranger):
                 num_bars=num_bars,
                 ticks_per_bar=ticks_per_bar,
                 bpm=bpm_val,
-                allow_strum=True,
+                allow_strum=chorus_allow_strum,
                 source_indices=set(accompaniment_bars),
+                silent_bars=silent_bars,
                 max_span=max_span_val,
                 bar_specs=bar_specs,
                 groove_style=groove_style,
@@ -2481,6 +2669,7 @@ class GuitarArranger(BaseArranger):
                 ticks_per_bar=ticks_per_bar,
                 bpm=bpm_val,
                 allow_strum=False,
+                silent_bars=silent_bars,
                 max_span=max_span_val,
                 bar_specs=bar_specs,
                 groove_style=groove_style,
@@ -2568,9 +2757,12 @@ class GuitarArranger(BaseArranger):
         practice_guide: dict = {
             "tempo_tier": tier,
             "groove_style": groove_style,
+            "arrangement_mode": arr_mode,
             "verse_pattern": verse_tip,
             "chorus_pattern": chorus_tip,
         }
+        if silent_bars:
+            practice_guide["silent_bars"] = len(silent_bars)
         if accompaniment_bars:
             practice_guide.update(
                 source_bars=len(accompaniment_bars),
